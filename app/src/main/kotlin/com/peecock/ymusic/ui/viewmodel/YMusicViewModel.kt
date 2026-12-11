@@ -24,6 +24,7 @@ import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import com.peecock.ymusic.data.repository.MusicRepository
 import com.peecock.ymusic.player.EqualizerUiState
 import com.peecock.ymusic.player.PlaybackManager
+import com.peecock.ymusic.player.PlaybackProgress
 import com.peecock.ymusic.player.PlaybackUiState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -80,6 +81,7 @@ class YMusicViewModel(
     val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
 
     val playbackState: StateFlow<PlaybackUiState> = playbackManager.state
+    val playbackProgress: StateFlow<PlaybackProgress> = playbackManager.progress
     val equalizerState: StateFlow<EqualizerUiState> = playbackManager.equalizerState
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)

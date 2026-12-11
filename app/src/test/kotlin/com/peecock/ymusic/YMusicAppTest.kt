@@ -7,7 +7,9 @@ import com.peecock.ymusic.data.model.ContentCountries
 import com.peecock.ymusic.data.model.EqualizerPresets
 import com.peecock.ymusic.data.model.PlaybackMode
 import com.peecock.ymusic.data.model.ResolvedMediaStream
+import com.peecock.ymusic.data.model.SearchFilter
 import com.peecock.ymusic.data.model.ThemeMode
+import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.data.model.VideoDownloadQuality
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
@@ -190,5 +192,93 @@ class YMusicAppTest {
         assertEquals("https://cdn.example.com/hls/video_720p.m3u8", selected720)
         assertEquals("2.5 MB", MediaDownloadManager.formatFileSize((2.5 * 1024 * 1024).toLong()))
         assertEquals("Kesariya - Arijit Singh", MediaDownloadManager.sanitizeFileName("Kesariya / : * - Arijit Singh"))
+    }
+
+    @Test
+    fun strictTrackMatchingRejectsWrongSongsAndRemixes() {
+        // Exact song + artist match passes
+        val goodScore = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Kesariya (From \"Brahmastra\") | Official Video",
+            cleanTargetTitle = "Kesariya",
+            cleanTargetArtist = "Arijit Singh",
+            candidateTitle = "Kesariya (From \"Brahmastra\")",
+            candidateArtistOrMeta = "Pritam, Arijit Singh, Amitabh Bhattacharya",
+            expectedDurationMs = 268_000L,
+            candidateDurationSec = 268
+        )
+        assertNotNull(goodScore)
+
+        // Completely different song with different artist must be rejected (null)
+        val wrongSong = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Chuttamalle Full Video Song",
+            cleanTargetTitle = "Chuttamalle",
+            cleanTargetArtist = "Shilpa Rao",
+            candidateTitle = "Devara Theme",
+            candidateArtistOrMeta = "Anirudh Ravichander",
+            expectedDurationMs = 222_000L,
+            candidateDurationSec = 180
+        )
+        assertEquals(null, wrongSong)
+
+        // Remix/Lo-Fi candidate when user asked for original song must be rejected
+        val remixMismatch = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Kesariya",
+            cleanTargetTitle = "Kesariya",
+            cleanTargetArtist = "Arijit Singh",
+            candidateTitle = "Kesariya (Lofi Remix)",
+            candidateArtistOrMeta = "Arijit Singh",
+            expectedDurationMs = 268_000L,
+            candidateDurationSec = 260
+        )
+        assertEquals(null, remixMismatch)
+
+        // Duration mismatch (>45s off, e.g. teaser vs full song) must be rejected
+        val durationMismatch = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Kesariya",
+            cleanTargetTitle = "Kesariya",
+            cleanTargetArtist = "Arijit Singh",
+            candidateTitle = "Kesariya",
+            candidateArtistOrMeta = "Arijit Singh",
+            expectedDurationMs = 268_000L,
+            candidateDurationSec = 95
+        )
+        assertEquals(null, durationMismatch)
+    }
+
+    @Test
+    fun searchRelevanceFiltersIrrelevantSongsAndRanksExactMatchesFirst() {
+        val mixedResults = listOf(
+            Track(id = "rel11111111", title = "Apna Bana Le", artist = "Arijit Singh", durationMs = 261_000L),
+            Track(id = "rem22222222", title = "Kesariya (Slowed + Reverb Remix)", artist = "DJ Mix", durationMs = 280_000L),
+            Track(id = "juk33333333", title = "Kesariya & Best Bollywood Jukebox", artist = "Sony Music", durationMs = 1_800_000L),
+            Track(id = "ori44444444", title = "Kesariya (From \"Brahmastra\")", artist = "Pritam, Arijit Singh", durationMs = 268_000L),
+            Track(id = "irr55555555", title = "Raataan Lambiyan", artist = "Jubin Nautiyal", durationMs = 230_000L),
+            Track(id = "off66666666", title = "Kesariya", artist = "Arijit Singh", durationMs = 268_000L)
+        )
+
+        val ranked = YouTubeMusicClient.rankAndFilterSearchResults(
+            query = "Kesariya",
+            tracks = mixedResults,
+            filter = SearchFilter.SONGS
+        )
+
+        // Completely irrelevant songs must be stripped out
+        assertTrue(ranked.none { it.id == "rel11111111" })
+        assertTrue(ranked.none { it.id == "irr55555555" })
+        // Exact original matches must rank ahead of remix and jukebox
+        assertTrue(ranked.first().id == "off66666666" || ranked.first().id == "ori44444444")
+        val originalIdx = ranked.indexOfFirst { it.id == "off66666666" }
+        val remixIdx = ranked.indexOfFirst { it.id == "rem22222222" }
+        assertTrue(originalIdx in 0 until remixIdx)
+
+        // Searching by artist name should still keep that artist's songs and remove other artists
+        val artistSearch = YouTubeMusicClient.rankAndFilterSearchResults(
+            query = "Arijit Singh",
+            tracks = mixedResults,
+            filter = SearchFilter.SONGS
+        )
+        assertTrue(artistSearch.any { it.id == "rel11111111" })
+        assertTrue(artistSearch.any { it.id == "off66666666" })
+        assertTrue(artistSearch.none { it.id == "irr55555555" })
     }
 }

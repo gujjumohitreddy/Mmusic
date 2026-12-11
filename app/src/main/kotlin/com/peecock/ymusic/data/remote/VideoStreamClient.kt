@@ -1,5 +1,6 @@
 package com.peecock.ymusic.data.remote
 
+import com.peecock.ymusic.data.model.ResolvedMediaStream
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.request.get
@@ -56,7 +57,8 @@ class VideoStreamClient {
     suspend fun resolveVideoCandidates(
         title: String,
         artist: String,
-        preferredVlink: String? = null
+        preferredVlink: String? = null,
+        expectedDurationMs: Long = 0L
     ): List<ResolvedVideoCandidate> = withContext(Dispatchers.IO) {
         val cleanTitle = JioSaavnClient.cleanTrackTitle(title)
         val cleanArtist = JioSaavnClient.cleanArtistName(artist)
@@ -65,12 +67,12 @@ class VideoStreamClient {
         coroutineScope {
             val dailymotionDeferred = async {
                 withTimeoutOrNull(4_500L) {
-                    fetchDailymotionMusicVideo(cleanTitle, cleanArtist)
+                    fetchDailymotionMusicVideo(title, cleanTitle, cleanArtist, expectedDurationMs)
                 }
             }
             val itunesDeferred = async {
                 withTimeoutOrNull(3_800L) {
-                    fetchItunesMusicVideos(cleanTitle, cleanArtist)
+                    fetchItunesMusicVideos(title, cleanTitle, cleanArtist)
                 }.orEmpty()
             }
 
@@ -100,8 +102,10 @@ class VideoStreamClient {
     }
 
     private suspend fun fetchDailymotionMusicVideo(
+        rawTitle: String,
         cleanTitle: String,
-        cleanArtist: String
+        cleanArtist: String,
+        expectedDurationMs: Long
     ): ResolvedVideoCandidate? {
         val queries = buildList {
             if (cleanArtist.isNotBlank() && !isGenericLabel(cleanArtist)) {
@@ -129,13 +133,155 @@ class VideoStreamClient {
             val list = root["list"]?.jsonArray ?: continue
             if (list.isEmpty()) continue
 
-            val scoredIds = scoreDailymotionCandidates(list, cleanTitle, cleanArtist)
+            val scoredIds = scoreDailymotionCandidates(list, rawTitle, cleanTitle, cleanArtist, expectedDurationMs)
             for (videoId in scoredIds.take(2)) {
                 val stream = fetchDailymotionMetadataStream(videoId)
                 if (stream != null) return stream
             }
         }
         return null
+    }
+
+    suspend fun resolveFullLengthVideoStream(
+        title: String,
+        artist: String,
+        expectedDurationMs: Long = 0L
+    ): ResolvedMediaStream? = withContext(Dispatchers.IO) {
+        val cleanTitle = JioSaavnClient.cleanTrackTitle(title)
+        val cleanArtist = JioSaavnClient.cleanArtistName(artist)
+        if (cleanTitle.isBlank()) return@withContext null
+
+        val candidate = withTimeoutOrNull(3_800L) {
+            fetchDailymotionMusicVideo(title, cleanTitle, cleanArtist, expectedDurationMs)
+        } ?: return@withContext null
+
+        ResolvedMediaStream(
+            audioUrl = candidate.url,
+            hlsManifestUrl = if (candidate.isHls) candidate.url else null,
+            muxedVideoUrl = if (!candidate.isHls) candidate.url else null,
+            audioCodecLabel = "HD Video • Synced Audio",
+            videoResolutionLabel = candidate.resolutionLabel,
+            userAgent = CHROME_UA,
+            sourceClient = candidate.source
+        )
+    }
+
+    suspend fun resolveVimeoVideoStream(
+        title: String,
+        artist: String,
+        expectedDurationMs: Long = 0L
+    ): ResolvedMediaStream? = withContext(Dispatchers.IO) {
+        val cleanTitle = JioSaavnClient.cleanTrackTitle(title)
+        val cleanArtist = JioSaavnClient.cleanArtistName(artist)
+        if (cleanTitle.isBlank()) return@withContext null
+
+        val query = if (cleanArtist.isNotBlank() && !isGenericLabel(cleanArtist)) {
+            "$cleanTitle $cleanArtist"
+        } else {
+            "$cleanTitle music video"
+        }
+
+        val searchHtml = runCatching {
+            withTimeoutOrNull(2_400L) {
+                httpClient.get("https://vimeo.com/search") {
+                    parameter("q", query)
+                    header("User-Agent", CHROME_UA)
+                    header("Accept-Language", "en-US,en;q=0.9")
+                }.bodyAsText()
+            }
+        }.getOrNull() ?: return@withContext null
+
+        val videoIds = Regex("\"uri\":\"/videos/(\\d{6,12})\"")
+            .findAll(searchHtml)
+            .map { it.groupValues[1] }
+            .distinct()
+            .take(3)
+            .toList()
+
+        for (videoId in videoIds) {
+            val configResp = runCatching {
+                withTimeoutOrNull(2_000L) {
+                    httpClient.get("https://player.vimeo.com/video/$videoId/config") {
+                        header("User-Agent", CHROME_UA)
+                        header("Referer", "https://vimeo.com/")
+                    }
+                }
+            }.getOrNull() ?: continue
+            if (!configResp.status.isSuccess()) continue
+
+            val root = runCatching {
+                json.parseToJsonElement(configResp.bodyAsText()).jsonObject
+            }.getOrNull() ?: continue
+
+            val videoObj = root["video"]?.jsonObject ?: continue
+            val candTitle = videoObj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val ownerName = videoObj["owner"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val durationSec = videoObj["duration"]?.jsonPrimitive?.intOrNull ?: 0
+            if (durationSec in 1..25 || durationSec > 900) continue
+
+            JioSaavnClient.scoreTrackMatch(
+                rawTargetTitle = title,
+                cleanTargetTitle = cleanTitle,
+                cleanTargetArtist = cleanArtist,
+                candidateTitle = candTitle,
+                candidateArtistOrMeta = "$ownerName $candTitle",
+                expectedDurationMs = expectedDurationMs,
+                candidateDurationSec = durationSec
+            ) ?: continue
+
+            val files = root["request"]?.jsonObject?.get("files")?.jsonObject ?: continue
+            val hlsCdns = files["hls"]?.jsonObject?.get("cdns")?.jsonObject
+            val hlsUrl = hlsCdns?.values?.firstOrNull()?.jsonObject
+                ?.get("url")?.jsonPrimitive?.contentOrNull
+                ?.takeIf { it.startsWith("https://") }
+
+            val progressive = files["progressive"]?.jsonArray.orEmpty().mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val url = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://") }
+                    ?: return@mapNotNull null
+                val height = obj["height"]?.jsonPrimitive?.intOrNull ?: 360
+                url to height
+            }
+            val bestProg = progressive.filter { it.second in 360..1080 }.maxByOrNull { it.second }
+                ?: progressive.maxByOrNull { it.second }
+
+            val verifiedHls = hlsUrl?.takeIf { probeReachable(it, "https://vimeo.com/") }
+            val verifiedProg = if (verifiedHls == null) {
+                bestProg?.first?.takeIf { probeReachable(it, "https://vimeo.com/") }
+            } else {
+                bestProg?.first
+            }
+
+            if (verifiedHls != null || verifiedProg != null) {
+                val primaryUrl = verifiedHls ?: verifiedProg!!
+                val resLabel = bestProg?.second?.takeIf { it > 0 }?.let { "${it}p HD" } ?: "HD Video"
+                return@withContext ResolvedMediaStream(
+                    audioUrl = primaryUrl,
+                    hlsManifestUrl = verifiedHls,
+                    muxedVideoUrl = verifiedProg,
+                    audioCodecLabel = "Vimeo HD • Synced",
+                    videoResolutionLabel = resLabel,
+                    userAgent = CHROME_UA,
+                    sourceClient = "VIMEO"
+                )
+            }
+        }
+        null
+    }
+
+    private suspend fun probeReachable(url: String, referer: String): Boolean {
+        return runCatching {
+            withTimeoutOrNull(2_200L) {
+                val probe = httpClient.get(url) {
+                    header("User-Agent", CHROME_UA)
+                    header("Referer", referer)
+                    if (!url.contains(".m3u8", ignoreCase = true)) {
+                        header("Range", "bytes=0-1")
+                    }
+                }
+                probe.status.value in 200..299
+            }
+        }.getOrNull() == true
     }
 
     private suspend fun fetchDailymotionMetadataStream(videoId: String): ResolvedVideoCandidate? {
@@ -152,10 +298,14 @@ class VideoStreamClient {
             json.parseToJsonElement(response.bodyAsText()).jsonObject
         }.getOrNull() ?: return null
 
-        return parseDailymotionMetadataQualities(root)
+        val candidate = parseDailymotionMetadataQualities(root) ?: return null
+        // Verify the HLS manifest / video stream is actually reachable (HTTP 200) before returning
+        val reachable = probeReachable(candidate.url, "https://www.dailymotion.com/")
+        return if (reachable) candidate else null
     }
 
     private suspend fun fetchItunesMusicVideos(
+        rawTitle: String,
         cleanTitle: String,
         cleanArtist: String
     ): List<ResolvedVideoCandidate> = coroutineScope {
@@ -170,7 +320,7 @@ class VideoStreamClient {
 
         val deferredLists = queries.map { (term, country) ->
             async {
-                queryItunesVideoSingle(term, country, cleanTitle, cleanArtist)
+                queryItunesVideoSingle(term, country, rawTitle, cleanTitle, cleanArtist)
             }
         }
 
@@ -184,6 +334,7 @@ class VideoStreamClient {
     private suspend fun queryItunesVideoSingle(
         term: String,
         country: String,
+        rawTitle: String,
         cleanTitle: String,
         cleanArtist: String
     ): List<Pair<ResolvedVideoCandidate, Int>> {
@@ -204,9 +355,6 @@ class VideoStreamClient {
         }.getOrNull() ?: return emptyList()
         val results = root["results"]?.jsonArray ?: return emptyList()
 
-        val targetTitleTokens = tokenize(cleanTitle)
-        val targetArtistTokens = tokenize(cleanArtist)
-
         return results.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
             val preview = obj["previewUrl"]?.jsonPrimitive?.contentOrNull
@@ -219,15 +367,13 @@ class VideoStreamClient {
 
             val trackName = obj["trackName"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val artistName = obj["artistName"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val trackTokens = tokenize(trackName)
-            val artistTokens = tokenize(artistName)
-
-            val titleOverlap = targetTitleTokens.count { it in trackTokens }
-            val artistOverlap = targetArtistTokens.count { it in artistTokens || it in trackTokens }
-            val exactTitleBoost = if (trackName.contains(cleanTitle, ignoreCase = true)) 8 else 0
-            val score = (titleOverlap * 6) + (artistOverlap * 3) + exactTitleBoost
-
-            if (score <= 0 && targetTitleTokens.isNotEmpty()) return@mapNotNull null
+            val score = JioSaavnClient.scoreTrackMatch(
+                rawTargetTitle = rawTitle,
+                cleanTargetTitle = cleanTitle,
+                cleanTargetArtist = cleanArtist,
+                candidateTitle = trackName,
+                candidateArtistOrMeta = artistName
+            ) ?: return@mapNotNull null
 
             ResolvedVideoCandidate(
                 url = preview,
@@ -241,12 +387,11 @@ class VideoStreamClient {
 
     private fun scoreDailymotionCandidates(
         list: JsonArray,
+        rawTitle: String,
         cleanTitle: String,
-        cleanArtist: String
+        cleanArtist: String,
+        expectedDurationMs: Long
     ): List<String> {
-        val targetTitleTokens = tokenize(cleanTitle)
-        val targetArtistTokens = tokenize(cleanArtist)
-
         return list.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
             val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
@@ -256,35 +401,25 @@ class VideoStreamClient {
 
             if (duration in 1..25 || duration > 900) return@mapNotNull null
 
-            val dmTokens = tokenize(dmTitle)
-            val titleOverlap = targetTitleTokens.count { it in dmTokens }
-            val artistOverlap = targetArtistTokens.count { it in dmTokens }
-            val exactBoost = if (dmTitle.contains(cleanTitle, ignoreCase = true)) 10 else 0
+            val baseScore = JioSaavnClient.scoreTrackMatch(
+                rawTargetTitle = rawTitle,
+                cleanTargetTitle = cleanTitle,
+                cleanTargetArtist = cleanArtist,
+                candidateTitle = dmTitle,
+                candidateArtistOrMeta = dmTitle,
+                expectedDurationMs = expectedDurationMs,
+                candidateDurationSec = duration
+            ) ?: return@mapNotNull null
+
             val musicChannelBoost = if (channel.equals("music", ignoreCase = true)) 4 else 0
             val durationBoost = if (duration in 90..480) 3 else 0
-            val score = (titleOverlap * 6) + (artistOverlap * 3) + exactBoost + musicChannelBoost + durationBoost
-
-            if (titleOverlap == 0 && exactBoost == 0 && targetTitleTokens.isNotEmpty()) {
-                return@mapNotNull null
-            }
-
-            id to score
+            id to (baseScore + musicChannelBoost + durationBoost)
         }
             .sortedByDescending { it.second }
             .map { it.first }
     }
 
-    private fun isGenericLabel(artist: String): Boolean {
-        val lower = artist.lowercase()
-        return lower.contains("unknown") ||
-            lower.contains("t-series") ||
-            lower.contains("sony music") ||
-            lower.contains("zee music") ||
-            lower.contains("yrf") ||
-            lower.contains("tips official") ||
-            lower.contains("saregama") ||
-            lower.contains("vevo")
-    }
+    private fun isGenericLabel(artist: String): Boolean = JioSaavnClient.isGenericLabel(artist)
 
     private fun tokenize(text: String): Set<String> =
         text.lowercase()

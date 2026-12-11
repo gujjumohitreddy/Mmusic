@@ -234,9 +234,14 @@ fun YMusicApp(
                         ) {
                             MiniPlayerBar(
                                 playbackState = playbackState,
+                                progressFlow = viewModel.playbackProgress,
                                 onExpand = { showNowPlaying = true },
                                 onPlayPause = { viewModel.playbackManager.togglePlayPause() },
-                                onSkipNext = { viewModel.playbackManager.skipNext() }
+                                onSkipNext = { viewModel.playbackManager.skipNext() },
+                                onDismiss = {
+                                    showNowPlaying = false
+                                    viewModel.playbackManager.stopAndDismiss()
+                                }
                             )
                         }
                         NavigationBar(
@@ -419,9 +424,14 @@ fun YMusicApp(
                     if (useNavRail && hasMiniPlayer) {
                         MiniPlayerBar(
                             playbackState = playbackState,
+                            progressFlow = viewModel.playbackProgress,
                             onExpand = { showNowPlaying = true },
                             onPlayPause = { viewModel.playbackManager.togglePlayPause() },
                             onSkipNext = { viewModel.playbackManager.skipNext() },
+                            onDismiss = {
+                                showNowPlaying = false
+                                viewModel.playbackManager.stopAndDismiss()
+                            },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
@@ -441,6 +451,7 @@ fun YMusicApp(
                 activeDownloads.values.any { it.track.id == currentTrack.id }
             NowPlayingOverlay(
                 playbackState = playbackState,
+                progressFlow = viewModel.playbackProgress,
                 exoPlayer = viewModel.playbackManager.exoPlayer,
                 okHttpClient = viewModel.playbackManager.okHttpClient,
                 webPlayerController = viewModel.playbackManager.webPlayerController,
@@ -448,10 +459,15 @@ fun YMusicApp(
                 isDownloaded = currentTrack != null && currentTrack.id in downloadedTrackIds,
                 isDownloading = isCurrentDownloading,
                 onCollapse = { showNowPlaying = false },
+                onStopAndClose = {
+                    showNowPlaying = false
+                    viewModel.playbackManager.stopAndDismiss()
+                },
                 onPlayPause = { viewModel.playbackManager.togglePlayPause() },
                 onSkipNext = { viewModel.playbackManager.skipNext() },
                 onSkipPrevious = { viewModel.playbackManager.skipPrevious() },
                 onSeekTo = { viewModel.playbackManager.seekTo(it) },
+                onSeekBy = { viewModel.playbackManager.seekBy(it) },
                 onToggleShuffle = { viewModel.playbackManager.toggleShuffle() },
                 onCycleRepeat = { viewModel.playbackManager.cycleRepeatMode() },
                 onSetPlaybackMode = { viewModel.playbackManager.setPlaybackMode(it) },

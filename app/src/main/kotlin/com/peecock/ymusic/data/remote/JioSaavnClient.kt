@@ -55,7 +55,8 @@ class JioSaavnClient(
         title: String,
         artist: String,
         quality: AudioQuality = AudioQuality.AUTO,
-        includeVideoLookup: Boolean = false
+        includeVideoLookup: Boolean = false,
+        expectedDurationMs: Long = 0L
     ): ResolvedMediaStream? = withContext(Dispatchers.IO) {
         val cleanTitle = cleanTrackTitle(title)
         val cleanArtist = cleanArtistName(artist)
@@ -64,13 +65,23 @@ class JioSaavnClient(
         coroutineScope {
             val saavnDeferred = async {
                 withTimeoutOrNull(4_500L) {
-                    resolveFromJioSaavn(cleanTitle, cleanArtist, quality)
+                    resolveFromJioSaavn(
+                        rawTitle = title,
+                        cleanTitle = cleanTitle,
+                        cleanArtist = cleanArtist,
+                        quality = quality,
+                        expectedDurationMs = expectedDurationMs
+                    )
                 }
             }
             val videoDeferred = if (includeVideoLookup) {
                 async {
                     withTimeoutOrNull(4_500L) {
-                        videoStreamClient.resolveVideoCandidates(cleanTitle, cleanArtist)
+                        videoStreamClient.resolveVideoCandidates(
+                            title = title,
+                            artist = artist,
+                            expectedDurationMs = expectedDurationMs
+                        )
                     }.orEmpty()
                 }
             } else {
@@ -108,12 +119,14 @@ class JioSaavnClient(
     }
 
     private suspend fun resolveFromJioSaavn(
+        rawTitle: String,
         cleanTitle: String,
         cleanArtist: String,
-        quality: AudioQuality
+        quality: AudioQuality,
+        expectedDurationMs: Long
     ): ResolvedMediaStream? {
         val queries = buildList {
-            if (cleanArtist.isNotBlank() && !cleanArtist.equals("Unknown Artist", ignoreCase = true)) {
+            if (cleanArtist.isNotBlank() && !isGenericLabel(cleanArtist)) {
                 add("$cleanTitle $cleanArtist")
             }
             add(cleanTitle)
@@ -123,14 +136,26 @@ class JioSaavnClient(
             val candidates = fetchJioSaavnSearchResults(query)
             if (candidates.isEmpty()) continue
 
-            val best = pickBestCandidate(candidates, cleanTitle, cleanArtist) ?: continue
-            val decryptedBase = decryptMediaUrl(best.encryptedUrl) ?: continue
-
-            val preferredUrls = buildBitrateFallbackUrls(
-                baseDecryptedUrl = decryptedBase,
-                has320 = best.has320Kbps,
-                quality = quality
-            )
+            val best = pickBestCandidate(
+                candidates = candidates,
+                rawTitle = rawTitle,
+                cleanTitle = cleanTitle,
+                cleanArtist = cleanArtist,
+                expectedDurationMs = expectedDurationMs
+            ) ?: continue
+            val preferredUrls = if (!best.directUrls.isNullOrEmpty()) {
+                when (quality) {
+                    AudioQuality.LOW -> best.directUrls.reversed()
+                    else -> best.directUrls
+                }
+            } else {
+                val decryptedBase = decryptMediaUrl(best.encryptedUrl) ?: continue
+                buildBitrateFallbackUrls(
+                    baseDecryptedUrl = decryptedBase,
+                    has320 = best.has320Kbps,
+                    quality = quality
+                )
+            }
 
             val verified = selectPlayableUrl(preferredUrls) ?: continue
             val bitrateKbps = when {
@@ -157,10 +182,18 @@ class JioSaavnClient(
         val subtitle: String,
         val encryptedUrl: String,
         val has320Kbps: Boolean,
-        val vlink: String?
+        val vlink: String?,
+        val durationSec: Int = 0,
+        val directUrls: List<String>? = null
     )
 
     private suspend fun fetchJioSaavnSearchResults(query: String): List<SaavnCandidate> {
+        val primary = fetchFromPrimarySaavnApi(query)
+        if (primary.isNotEmpty()) return primary
+        return fetchFromSaavnMirrorApi(query)
+    }
+
+    private suspend fun fetchFromPrimarySaavnApi(query: String): List<SaavnCandidate> {
         val response = runCatching {
             httpClient.get("https://www.jiosaavn.com/api.php") {
                 parameter("__call", "search.getResults")
@@ -207,34 +240,95 @@ class JioSaavnClient(
                 .equals("true", ignoreCase = true)
             val vlink = moreInfo?.get("vlink")?.jsonPrimitive?.contentOrNull
                 ?.takeIf { it.startsWith("http") }
+            val durationSec = (moreInfo?.get("duration")?.jsonPrimitive?.contentOrNull
+                ?: obj["duration"]?.jsonPrimitive?.contentOrNull)
+                ?.toIntOrNull() ?: 0
 
             SaavnCandidate(
                 title = songTitle,
                 subtitle = subtitle,
                 encryptedUrl = encrypted,
                 has320Kbps = has320,
-                vlink = vlink
+                vlink = vlink,
+                durationSec = durationSec
+            )
+        }
+    }
+
+    private suspend fun fetchFromSaavnMirrorApi(query: String): List<SaavnCandidate> {
+        val response = runCatching {
+            withTimeoutOrNull(2_400L) {
+                httpClient.get("https://saavn.dev/api/search/songs") {
+                    parameter("query", query)
+                    parameter("limit", "6")
+                    header("User-Agent", CHROME_UA)
+                }
+            }
+        }.getOrNull() ?: return emptyList()
+        if (!response.status.isSuccess()) return emptyList()
+
+        val root = runCatching {
+            json.parseToJsonElement(response.bodyAsText()).jsonObject
+        }.getOrNull() ?: return emptyList()
+        val results = root["data"]?.jsonObject?.get("results")?.jsonArray ?: return emptyList()
+
+        return results.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val songTitle = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty().decodeHtmlEntities()
+            if (songTitle.isBlank()) return@mapNotNull null
+            val primaryArtists = obj["artists"]?.jsonObject?.get("primary")?.jsonArray.orEmpty()
+                .mapNotNull { (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull }
+                .joinToString(", ")
+            val albumName = obj["album"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val durationSec = obj["duration"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+            val downloadUrls = obj["downloadUrl"]?.jsonArray.orEmpty()
+                .mapNotNull { item ->
+                    val dObj = item as? JsonObject ?: return@mapNotNull null
+                    val url = dObj["url"]?.jsonPrimitive?.contentOrNull
+                        ?.replace("http://", "https://")
+                        ?.takeIf { it.startsWith("https://") }
+                        ?: return@mapNotNull null
+                    val kbps = dObj["quality"]?.jsonPrimitive?.contentOrNull
+                        ?.filter { it.isDigit() }?.toIntOrNull() ?: 96
+                    url to kbps
+                }
+                .sortedByDescending { it.second }
+                .map { it.first }
+                .distinct()
+            if (downloadUrls.isEmpty()) return@mapNotNull null
+
+            SaavnCandidate(
+                title = songTitle,
+                subtitle = "$primaryArtists $albumName".trim().decodeHtmlEntities(),
+                encryptedUrl = "",
+                has320Kbps = downloadUrls.any { it.contains("_320.") },
+                vlink = null,
+                durationSec = durationSec,
+                directUrls = downloadUrls
             )
         }
     }
 
     private fun pickBestCandidate(
         candidates: List<SaavnCandidate>,
+        rawTitle: String,
         cleanTitle: String,
-        cleanArtist: String
+        cleanArtist: String,
+        expectedDurationMs: Long
     ): SaavnCandidate? {
-        val targetTitleTokens = tokenize(cleanTitle)
-        val targetArtistTokens = tokenize(cleanArtist)
-
-        return candidates.maxByOrNull { cand ->
-            val candTitleTokens = tokenize(cand.title)
-            val candSubTokens = tokenize(cand.subtitle)
-            val titleOverlap = targetTitleTokens.count { it in candTitleTokens }
-            val artistOverlap = targetArtistTokens.count { it in candSubTokens || it in candTitleTokens }
-            val exactBoost = if (cand.title.equals(cleanTitle, ignoreCase = true)) 10 else 0
+        return candidates.mapNotNull { cand ->
+            val score = scoreTrackMatch(
+                rawTargetTitle = rawTitle,
+                cleanTargetTitle = cleanTitle,
+                cleanTargetArtist = cleanArtist,
+                candidateTitle = cand.title,
+                candidateArtistOrMeta = cand.subtitle,
+                expectedDurationMs = expectedDurationMs,
+                candidateDurationSec = cand.durationSec
+            ) ?: return@mapNotNull null
             val qualityBoost = if (cand.has320Kbps) 1 else 0
-            (titleOverlap * 5) + (artistOverlap * 3) + exactBoost + qualityBoost
-        }
+            cand to (score + qualityBoost)
+        }.maxByOrNull { it.second }?.first
     }
 
     private suspend fun selectPlayableUrl(urls: List<String>): String? {
@@ -303,6 +397,162 @@ class JioSaavnClient(
         private const val SAAVN_DES_KEY = "38346591"
         private const val CHROME_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
+
+        private val MATCH_STOPWORDS = setOf(
+            "the", "and", "for", "from", "song", "songs", "full", "video", "audio",
+            "official", "lyric", "lyrical", "lyrics", "music", "hd", "4k", "feat",
+            "ft", "with", "movie", "film", "status", "telugu", "tamil", "hindi",
+            "punjabi", "malayalam", "kannada", "bhojpuri", "marathi", "bengali",
+            "part", "version", "track", "new", "hit", "best", "latest", "ost",
+            "theme", "promo", "teaser", "trailer", "title"
+        )
+
+        private val VARIANT_KEYWORDS = setOf(
+            "remix", "lofi", "slowed", "reverb", "mashup", "cover", "karaoke",
+            "instrumental", "unplugged", "acoustic", "ringtone", "jukebox", "8d"
+        )
+
+        fun isGenericLabel(artist: String): Boolean {
+            val lower = artist.lowercase()
+            return lower.isBlank() ||
+                lower.contains("unknown") ||
+                lower.contains("t-series") ||
+                lower.contains("sony music") ||
+                lower.contains("zee music") ||
+                lower.contains("yrf") ||
+                lower.contains("yash raj") ||
+                lower.contains("tips") ||
+                lower.contains("saregama") ||
+                lower.contains("vevo") ||
+                lower.contains("aditya music") ||
+                lower.contains("lahari") ||
+                lower.contains("think music") ||
+                lower.contains("speed records") ||
+                lower.contains("desi music") ||
+                lower.contains("sun tv") ||
+                lower.contains("sun pictures") ||
+                lower.contains("mythri") ||
+                lower.contains("sithara") ||
+                lower.contains("dharma") ||
+                lower.contains("hombale") ||
+                lower.contains("lyca") ||
+                lower.contains("junglee") ||
+                lower.contains("geetha arts") ||
+                lower.contains("mango music") ||
+                lower.contains("times music") ||
+                lower.contains("white hill") ||
+                lower.contains("eros") ||
+                lower.contains("red chillies") ||
+                lower.contains("svcc") ||
+                lower.contains("vyjayanthi") ||
+                lower.contains("uv creations") ||
+                lower.contains("pen movies") ||
+                lower.contains("films") ||
+                lower.contains("studios") ||
+                lower.contains("productions") ||
+                lower.contains("entertainment") ||
+                lower.contains("records") ||
+                lower.contains("music india") ||
+                lower.contains("official")
+        }
+
+        fun normalizeForCompare(text: String): String =
+            text.lowercase()
+                .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+        fun meaningfulTokens(text: String): Set<String> =
+            normalizeForCompare(text)
+                .split(" ")
+                .filter { it.length >= 2 && it !in MATCH_STOPWORDS }
+                .toSet()
+
+        /**
+         * Strictly verifies whether an external audio/video candidate actually matches the requested track.
+         * Returns null when the candidate is likely a different song or mismatched remix/cover/duration.
+         */
+        fun scoreTrackMatch(
+            rawTargetTitle: String,
+            cleanTargetTitle: String,
+            cleanTargetArtist: String,
+            candidateTitle: String,
+            candidateArtistOrMeta: String,
+            expectedDurationMs: Long = 0L,
+            candidateDurationSec: Int = 0
+        ): Int? {
+            val normTarget = normalizeForCompare(cleanTargetTitle)
+            val normCand = normalizeForCompare(cleanTrackTitle(candidateTitle))
+            if (normTarget.isBlank() || normCand.isBlank()) return null
+
+            // Reject variant mismatches (e.g., user asked for original song, candidate is Remix/Karaoke/Lo-Fi/Mashup)
+            val targetRawLower = "${rawTargetTitle.lowercase()} ${cleanTargetTitle.lowercase()}"
+            val candRawLower = "${candidateTitle.lowercase()} ${candidateArtistOrMeta.lowercase()}"
+            for (variant in VARIANT_KEYWORDS) {
+                val targetHas = targetRawLower.contains(variant)
+                val candHas = candRawLower.contains(variant)
+                if (targetHas != candHas) {
+                    return null
+                }
+            }
+
+            // Reject wildly different durations when both are known (> 45s difference)
+            if (expectedDurationMs > 30_000L && candidateDurationSec > 30) {
+                val expectedSec = (expectedDurationMs / 1000L).toInt()
+                if (kotlin.math.abs(expectedSec - candidateDurationSec) > 45) {
+                    return null
+                }
+            }
+
+            val targetTitleTokens = meaningfulTokens(cleanTargetTitle)
+            val candTitleTokens = meaningfulTokens(cleanTrackTitle(candidateTitle))
+            val candAllTokens = meaningfulTokens("$candidateTitle $candidateArtistOrMeta")
+
+            val exactTitleMatch = normCand == normTarget
+            val substringTitleMatch = !exactTitleMatch && normTarget.length >= 4 &&
+                (normCand.contains(normTarget) || normTarget.contains(normCand))
+
+            val titleOverlap = targetTitleTokens.count { it in candTitleTokens }
+            val titleRecall = if (targetTitleTokens.isNotEmpty()) {
+                titleOverlap.toFloat() / targetTitleTokens.size.toFloat()
+            } else {
+                0f
+            }
+
+            // Require strong title coverage so unrelated songs sharing 1 generic word are NEVER chosen
+            val titlePassed = when {
+                exactTitleMatch -> true
+                targetTitleTokens.isEmpty() -> substringTitleMatch
+                targetTitleTokens.size == 1 -> titleOverlap == 1 && (candTitleTokens.size <= 3 || substringTitleMatch)
+                targetTitleTokens.size == 2 -> titleOverlap == 2 || (substringTitleMatch && titleOverlap >= 1)
+                else -> (titleOverlap >= 2 && titleRecall >= 0.65f) || substringTitleMatch
+            }
+            if (!titlePassed) return null
+
+            val artistIsSpecific = cleanTargetArtist.isNotBlank() && !isGenericLabel(cleanTargetArtist)
+            val targetArtistTokens = if (artistIsSpecific) meaningfulTokens(cleanTargetArtist) else emptySet()
+            val artistOverlap = if (targetArtistTokens.isNotEmpty()) {
+                targetArtistTokens.count { it in candAllTokens }
+            } else {
+                0
+            }
+
+            // When a specific artist is known, enforce artist match unless title match is exact/distinctive
+            if (artistIsSpecific && targetArtistTokens.isNotEmpty() && artistOverlap == 0) {
+                val strongUniqueTitle = (exactTitleMatch && normTarget.length >= 4) ||
+                    (titleRecall >= 0.9f && titleOverlap >= 2)
+                if (!strongUniqueTitle) return null
+            }
+
+            var score = (titleOverlap * 8) + (artistOverlap * 6)
+            if (exactTitleMatch) score += 25
+            else if (substringTitleMatch) score += 10
+            if (expectedDurationMs > 30_000L && candidateDurationSec > 30) {
+                val diff = kotlin.math.abs((expectedDurationMs / 1000L).toInt() - candidateDurationSec)
+                if (diff <= 10) score += 6
+            }
+            return score
+        }
 
         fun cleanTrackTitle(raw: String): String {
             var cleaned = raw

@@ -13,6 +13,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.Favorite
@@ -59,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,19 +73,23 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.SubcomposeAsyncImage
 import com.peecock.ymusic.R
 import com.peecock.ymusic.data.model.PlaybackMode
 import com.peecock.ymusic.data.model.PlaylistSummary
 import com.peecock.ymusic.data.model.Track
+import com.peecock.ymusic.player.PlaybackProgress
 import com.peecock.ymusic.player.PlaybackUiState
 import com.peecock.ymusic.ui.theme.dynamicAmbientColorFor
+import kotlinx.coroutines.flow.StateFlow
 
 fun Modifier.bouncyClickable(
     scaleDown: Float = 0.96f,
@@ -542,14 +549,18 @@ fun FeaturedTrackCard(
 @Composable
 fun MiniPlayerBar(
     playbackState: PlaybackUiState,
+    progressFlow: StateFlow<PlaybackProgress>,
     onExpand: () -> Unit,
     onPlayPause: () -> Unit,
     onSkipNext: () -> Unit,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val track = playbackState.currentTrack ?: return
-    val targetProgress = if (playbackState.durationMs > 0L) {
-        (playbackState.positionMs.toFloat() / playbackState.durationMs.toFloat()).coerceIn(0f, 1f)
+    val playbackProgress by progressFlow.collectAsStateWithLifecycle()
+    val effectiveDuration = playbackProgress.durationMs.takeIf { it > 0L } ?: playbackState.durationMs
+    val targetProgress = if (effectiveDuration > 0L) {
+        (playbackProgress.positionMs.toFloat() / effectiveDuration.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
@@ -564,10 +575,53 @@ fun MiniPlayerBar(
         label = "mini_ambient"
     )
 
+    var dragOffsetX by remember(track.id) { mutableFloatStateOf(0f) }
+    var dragOffsetY by remember(track.id) { mutableFloatStateOf(0f) }
+    val animatedOffsetX by animateFloatAsState(
+        targetValue = dragOffsetX,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "mini_drag_x"
+    )
+    val animatedOffsetY by animateFloatAsState(
+        targetValue = dragOffsetY,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "mini_drag_y"
+    )
+    val dismissProgress = maxOf(
+        kotlin.math.abs(animatedOffsetX) / 220f,
+        animatedOffsetY.coerceAtLeast(0f) / 130f
+    ).coerceIn(0f, 1f)
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp)
+            .graphicsLayer {
+                translationX = animatedOffsetX
+                translationY = animatedOffsetY
+                alpha = 1f - (dismissProgress * 0.55f)
+            }
+            .pointerInput(track.id) {
+                detectDragGestures(
+                    onDragEnd = {
+                        if (kotlin.math.abs(dragOffsetX) > 150f || dragOffsetY > 85f) {
+                            onDismiss()
+                        } else {
+                            dragOffsetX = 0f
+                            dragOffsetY = 0f
+                        }
+                    },
+                    onDragCancel = {
+                        dragOffsetX = 0f
+                        dragOffsetY = 0f
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        dragOffsetX += dragAmount.x
+                        dragOffsetY = (dragOffsetY + dragAmount.y).coerceAtLeast(0f)
+                    }
+                )
+            }
             .clip(RoundedCornerShape(22.dp))
             .bouncyClickable(scaleDown = 0.985f, onClick = onExpand)
             .testTag("mini_player_bar"),
@@ -676,7 +730,19 @@ fun MiniPlayerBar(
                         imageVector = Icons.Rounded.SkipNext,
                         contentDescription = stringResource(R.string.cd_next),
                         tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(26.dp)
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("mini_player_close")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = stringResource(R.string.cd_stop_close),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }

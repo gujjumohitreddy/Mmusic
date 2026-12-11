@@ -45,6 +45,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
+data class PlaybackProgress(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L
+)
+
 data class PlaybackUiState(
     val currentTrack: Track? = null,
     val queue: List<Track> = emptyList(),
@@ -91,6 +96,9 @@ class PlaybackManager(
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
+    private val _progress = MutableStateFlow(PlaybackProgress())
+    val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
+
     val equalizerState: StateFlow<EqualizerUiState> = equalizerEngine.state
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
@@ -101,12 +109,15 @@ class PlaybackManager(
     private var sleepTimerJob: Job? = null
     private var fadeInJob: Job? = null
     private var embedRecoveryJob: Job? = null
+    private var bufferingWatchdogJob: Job? = null
+    private var prefetchJob: Job? = null
 
     private var activeStream: ResolvedMediaStream? = null
     private var failedClientsForTrack = mutableSetOf<String>()
     private var blockedWebVideoIds = mutableSetOf<String>()
     private var usedDirectWatchForTrack = false
     private var autoMixTriggeredForTrackId: String? = null
+    private var prefetchedForTrackId: String? = null
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -128,8 +139,11 @@ class PlaybackManager(
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
                     _state.update { it.copy(isBuffering = true, durationMs = duration) }
+                    _progress.update { it.copy(durationMs = duration) }
+                    scheduleExoBufferingWatchdog()
                 }
                 Player.STATE_READY -> {
+                    cancelExoBufferingWatchdog()
                     equalizerEngine.attachToAudioSession(exoPlayer.audioSessionId)
                     _state.update {
                         it.copy(
@@ -139,12 +153,16 @@ class PlaybackManager(
                             errorMessage = null
                         )
                     }
+                    _progress.update { it.copy(durationMs = duration) }
+                    scheduleNextTrackPrefetch()
                 }
                 Player.STATE_ENDED -> {
+                    cancelExoBufferingWatchdog()
                     _state.update { it.copy(isPlaying = false, isBuffering = false) }
                     handleTrackEnded()
                 }
                 Player.STATE_IDLE -> {
+                    cancelExoBufferingWatchdog()
                     _state.update { it.copy(isBuffering = false) }
                 }
             }
@@ -152,28 +170,77 @@ class PlaybackManager(
 
         override fun onPlayerError(error: PlaybackException) {
             if (_state.value.usingWebEngine) return
-            val track = _state.value.currentTrack ?: return
-            val currentSource = activeStream?.sourceClient
-            if (currentSource != null) {
-                failedClientsForTrack.add(currentSource)
-                repository.invalidateStreamCache(track.id)
-            }
-            // Retry alternate direct stream source once (e.g., JioSaavn <-> YouTube) before WebView fallback
-            if (failedClientsForTrack.size == 1) {
-                startPlaybackForTrack(
-                    track = track,
-                    resumePositionMs = _state.value.positionMs,
-                    resetFailures = false,
-                    fadeIn = false
-                )
-                return
-            }
-            // Seamless fallback to built-in YouTube WebView Audio & HD Video engine
-            startWebEnginePlayback(
+            cancelExoBufferingWatchdog()
+            failoverCurrentExoSource()
+        }
+    }
+
+    private fun failoverCurrentExoSource() {
+        val track = _state.value.currentTrack ?: return
+        val currentSource = activeStream?.sourceClient
+        if (currentSource != null) {
+            failedClientsForTrack.add(currentSource)
+            repository.invalidateStreamCache(track.id)
+        }
+        val resumePos = _progress.value.positionMs.coerceAtLeast(0L)
+        // Retry up to 3 alternate verified native sources (YouTube / Invidious / Piped / JioSaavn / Dailymotion / PeerTube / Vimeo / Audius / SoundCloud / Archive)
+        if (failedClientsForTrack.size <= 3) {
+            startPlaybackForTrack(
                 track = track,
-                resumePositionMs = _state.value.positionMs,
+                resumePositionMs = resumePos,
+                resetFailures = false,
                 fadeIn = false
             )
+            return
+        }
+        // Final seamless fallback to built-in direct YouTube Audio & HD Video WebView engine
+        startWebEnginePlayback(
+            track = track,
+            resumePositionMs = resumePos,
+            fadeIn = false
+        )
+    }
+
+    private fun scheduleExoBufferingWatchdog() {
+        bufferingWatchdogJob?.cancel()
+        val trackId = _state.value.currentTrack?.id ?: return
+        val startPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        bufferingWatchdogJob = scope.launch {
+            delay(5_500L)
+            val ui = _state.value
+            if (!ui.usingWebEngine &&
+                ui.currentTrack?.id == trackId &&
+                exoPlayer.playbackState == Player.STATE_BUFFERING &&
+                exoPlayer.currentPosition <= startPos + 250L
+            ) {
+                failoverCurrentExoSource()
+            }
+        }
+    }
+
+    private fun cancelExoBufferingWatchdog() {
+        bufferingWatchdogJob?.cancel()
+        bufferingWatchdogJob = null
+    }
+
+    private fun scheduleNextTrackPrefetch() {
+        val ui = _state.value
+        val currentTrackId = ui.currentTrack?.id ?: return
+        if (prefetchedForTrackId == currentTrackId) return
+        val nextTrack = ui.queue.getOrNull(ui.currentIndex + 1) ?: return
+        prefetchedForTrackId = currentTrackId
+        val quality = ui.audioQuality
+        val preferVideo = ui.playbackMode == PlaybackMode.VIDEO
+        prefetchJob?.cancel()
+        prefetchJob = scope.launch {
+            delay(1_200L)
+            runCatching {
+                repository.prefetchMediaStream(
+                    track = nextTrack,
+                    quality = quality,
+                    preferFullVideo = preferVideo
+                )
+            }
         }
     }
 
@@ -198,19 +265,17 @@ class PlaybackManager(
                     errorMessage = null
                 )
             }
+            if (isPlaying) {
+                scheduleNextTrackPrefetch()
+            }
         }
 
         override fun onProgress(positionMs: Long, durationMs: Long) {
             if (!_state.value.usingWebEngine) return
             val effectiveDur = durationMs.takeIf { it > 0L }
                 ?: _state.value.currentTrack?.durationMs
-                ?: _state.value.durationMs
-            _state.update {
-                it.copy(
-                    positionMs = positionMs,
-                    durationMs = effectiveDur
-                )
-            }
+                ?: _progress.value.durationMs
+            _progress.value = PlaybackProgress(positionMs = positionMs, durationMs = effectiveDur)
             evaluateAutoMix(positionMs, effectiveDur, isWebEngine = true)
         }
 
@@ -227,34 +292,13 @@ class PlaybackManager(
 
             embedRecoveryJob?.cancel()
             embedRecoveryJob = scope.launch {
-                // First try an embeddable lyric/audio alternate of the exact same track
-                if (blockedWebVideoIds.size <= 2) {
-                    val alternates = runCatching {
-                        repository.findAlternateVideoIds(
-                            title = track.title,
-                            artist = track.artist,
-                            excludeIds = blockedWebVideoIds.toSet()
-                        )
-                    }.getOrDefault(emptyList())
-
-                    val nextCandidate = alternates.firstOrNull()
-                    if (nextCandidate != null && _state.value.currentTrack?.id == track.id) {
-                        webPlayerController.loadVideo(
-                            videoId = nextCandidate,
-                            startPositionMs = _state.value.positionMs,
-                            playbackSpeed = _state.value.playbackSpeed,
-                            volumePercent = 100
-                        )
-                        return@launch
-                    }
-                }
-
-                // Final automatic fallback: load direct mobile YouTube watch page inside WebView
+                // Immediately switch to direct mobile YouTube watch for the EXACT track.id
+                // (never search for random alternate uploads that mismatch the video or delay startup)
                 if (!usedDirectWatchForTrack && _state.value.currentTrack?.id == track.id) {
                     usedDirectWatchForTrack = true
                     webPlayerController.loadDirectMobileWatch(
                         videoId = track.id,
-                        startPositionMs = _state.value.positionMs
+                        startPositionMs = _progress.value.positionMs
                     )
                     return@launch
                 }
@@ -301,6 +345,7 @@ class PlaybackManager(
         val targetMode = preferredMode ?: if (track.isVideo) PlaybackMode.VIDEO else _state.value.defaultPlaybackMode
 
         autoMixTriggeredForTrackId = null
+        _progress.value = PlaybackProgress(positionMs = 0L, durationMs = track.durationMs)
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -373,7 +418,7 @@ class PlaybackManager(
             sourceClient = "LOCAL_DOWNLOAD"
         )
         activeStream = localStream
-
+        _progress.value = PlaybackProgress(positionMs = 0L, durationMs = track.durationMs)
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -413,6 +458,7 @@ class PlaybackManager(
         if (index !in currentQueue.indices) return
         val track = currentQueue[index]
         autoMixTriggeredForTrackId = null
+        _progress.value = PlaybackProgress(positionMs = 0L, durationMs = track.durationMs)
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -440,23 +486,37 @@ class PlaybackManager(
         val ui = _state.value
         _state.update { it.copy(playbackMode = mode) }
 
-        // Web engine already streams both audio & HD video continuously with zero reload
+        // Web engine already streams both exact audio & HD video continuously with zero reload
         if (ui.usingWebEngine) return
 
-        val track = ui.currentTrack
+        val track = ui.currentTrack ?: return
         val stream = activeStream
-        // Ambient HD video runs on a dedicated muted video surface so main Hi-Fi audio never reloads
-        if (stream != null && !stream.hasFullVideo) {
-            if (mode == PlaybackMode.VIDEO && track != null && ui.ambientVideoUrl.isNullOrBlank()) {
-                resolveVideoForCurrentTrack(track, preferredVlink = stream.ambientVideoUrl)
-            }
-            return
-        }
-
         val savedPosition = exoPlayer.currentPosition.coerceAtLeast(0L)
         val wasPlaying = exoPlayer.isPlaying || exoPlayer.playWhenReady
 
-        if (track != null && stream != null) {
+        // Switching Audio -> Video when current stream is audio-only (e.g. JioSaavn):
+        // Resolve the EXACT synchronized video+audio stream for track.id at savedPosition
+        // instead of attaching a separate unsynced video clip.
+        if (mode == PlaybackMode.VIDEO && (stream == null || !stream.hasFullVideo)) {
+            _state.update {
+                it.copy(
+                    isResolvingVideo = true,
+                    isBuffering = true,
+                    ambientVideoUrl = null,
+                    fallbackVideoUrls = emptyList(),
+                    ambientVideoIsFullLength = false
+                )
+            }
+            startPlaybackForTrack(
+                track = track,
+                resumePositionMs = savedPosition,
+                resetFailures = false,
+                fadeIn = false
+            )
+            return
+        }
+
+        if (stream != null) {
             prepareMediaSource(
                 track = track,
                 stream = stream,
@@ -555,7 +615,7 @@ class PlaybackManager(
         }
 
         if (exoPlayer.playbackState == Player.STATE_IDLE || exoPlayer.mediaItemCount == 0) {
-            startPlaybackForTrack(currentTrack, resumePositionMs = ui.positionMs, resetFailures = true)
+            startPlaybackForTrack(currentTrack, resumePositionMs = _progress.value.positionMs, resetFailures = true)
         } else if (exoPlayer.isPlaying) {
             exoPlayer.pause()
         } else {
@@ -585,7 +645,7 @@ class PlaybackManager(
 
     fun skipPrevious() {
         val current = _state.value
-        val activePos = if (current.usingWebEngine) current.positionMs else exoPlayer.currentPosition
+        val activePos = if (current.usingWebEngine) _progress.value.positionMs else exoPlayer.currentPosition
         if (activePos > 3_500L) {
             seekTo(0L)
             return
@@ -607,7 +667,52 @@ class PlaybackManager(
         } else {
             exoPlayer.seekTo(clamped)
         }
-        _state.update { it.copy(positionMs = clamped) }
+        _progress.update { it.copy(positionMs = clamped) }
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val current = _state.value
+        val activePos = if (current.usingWebEngine) _progress.value.positionMs else exoPlayer.currentPosition.coerceAtLeast(0L)
+        val maxDur = _progress.value.durationMs.takeIf { it > 0L }
+            ?: current.durationMs.takeIf { it > 0L }
+            ?: exoPlayer.duration.takeIf { it > 0L }
+            ?: Long.MAX_VALUE
+        val target = (activePos + deltaMs).coerceIn(0L, maxDur)
+        seekTo(target)
+    }
+
+    fun stopAndDismiss() {
+        stopProgressTicker()
+        cancelExoBufferingWatchdog()
+        sleepTimerJob?.cancel()
+        resolveJob?.cancel()
+        videoLookupJob?.cancel()
+        lyricsJob?.cancel()
+        fadeInJob?.cancel()
+        embedRecoveryJob?.cancel()
+        prefetchJob?.cancel()
+        activeStream = null
+        autoMixTriggeredForTrackId = null
+        prefetchedForTrackId = null
+        failedClientsForTrack.clear()
+        blockedWebVideoIds.clear()
+        usedDirectWatchForTrack = false
+        webPlayerController.stopAndMute()
+        runCatching {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+        }
+        _progress.value = PlaybackProgress()
+        _state.update { prev ->
+            PlaybackUiState(
+                audioQuality = prev.audioQuality,
+                defaultPlaybackMode = prev.defaultPlaybackMode,
+                autoMixEnabled = prev.autoMixEnabled,
+                crossfadeSeconds = prev.crossfadeSeconds,
+                playbackSpeed = prev.playbackSpeed
+            )
+        }
     }
 
     fun toggleShuffle() {
@@ -666,7 +771,7 @@ class PlaybackManager(
         val track = _state.value.currentTrack ?: return
         repository.invalidateStreamCache(track.id)
         _state.update { it.copy(errorMessage = null, isResolvingStream = true, isBuffering = true) }
-        startPlaybackForTrack(track, resumePositionMs = _state.value.positionMs, resetFailures = true)
+        startPlaybackForTrack(track, resumePositionMs = _progress.value.positionMs, resetFailures = true)
     }
 
     fun clearError() {
@@ -700,9 +805,17 @@ class PlaybackManager(
         fadeIn: Boolean = false
     ) {
         ensureServiceSessionBound()
+        cancelExoBufferingWatchdog()
         resolveJob?.cancel()
         videoLookupJob?.cancel()
         embedRecoveryJob?.cancel()
+        fadeInJob?.cancel()
+        // Immediately silence both playback engines so two songs can NEVER mix or overlap
+        webPlayerController.stopAndMute()
+        runCatching {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+        }
         if (resetFailures) {
             failedClientsForTrack.clear()
             blockedWebVideoIds.clear()
@@ -795,11 +908,6 @@ class PlaybackManager(
                     playImmediately = true,
                     fadeIn = fadeIn
                 )
-                // Always pre-resolve HD music video in the background if audio-only resolved first
-                // so tapping the Video tab starts HD video immediately with zero audio reload
-                if (!stream.hasFullVideo && stream.ambientVideoUrl.isNullOrBlank()) {
-                    resolveVideoForCurrentTrack(track, preferredVlink = null)
-                }
             }.onFailure {
                 // Direct JioSaavn & YouTube streams unavailable:
                 // seamlessly start the built-in YouTube Audio & HD Video WebView Engine
@@ -901,8 +1009,9 @@ class PlaybackManager(
         val httpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
             .setUserAgent(ua)
             .apply {
-                if (stream.sourceClient == "DAILYMOTION") {
-                    setDefaultRequestProperties(mapOf("Referer" to "https://www.dailymotion.com/"))
+                when (stream.sourceClient) {
+                    "DAILYMOTION" -> setDefaultRequestProperties(mapOf("Referer" to "https://www.dailymotion.com/"))
+                    "VIMEO" -> setDefaultRequestProperties(mapOf("Referer" to "https://vimeo.com/"))
                 }
             }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
@@ -927,9 +1036,18 @@ class PlaybackManager(
             return builder.build()
         }
 
+        val quality = _state.value.audioQuality
         val mediaSource = when (mode) {
             PlaybackMode.VIDEO -> {
                 when {
+                    // Single adaptive HLS manifest starts fastest & guarantees frame-accurate A/V sync
+                    !stream.hlsManifestUrl.isNullOrBlank() && quality != AudioQuality.HIGH -> {
+                        mediaSourceFactory.createMediaSource(buildItem(track.id, stream.hlsManifestUrl))
+                    }
+                    // Single muxed progressive MP4 in Auto/Data-Saver starts in <1s with locked A/V sync
+                    quality != AudioQuality.HIGH && !stream.muxedVideoUrl.isNullOrBlank() -> {
+                        mediaSourceFactory.createMediaSource(buildItem(track.id, stream.muxedVideoUrl))
+                    }
                     !stream.videoUrl.isNullOrBlank() && stream.audioUrl != stream.videoUrl -> {
                         val videoItem = buildItem("${track.id}_v", stream.videoUrl)
                         val audioItem = buildItem("${track.id}_a", stream.audioUrl)
@@ -938,11 +1056,11 @@ class PlaybackManager(
                             mediaSourceFactory.createMediaSource(audioItem)
                         )
                     }
-                    !stream.muxedVideoUrl.isNullOrBlank() -> {
-                        mediaSourceFactory.createMediaSource(buildItem(track.id, stream.muxedVideoUrl))
-                    }
                     !stream.hlsManifestUrl.isNullOrBlank() -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.hlsManifestUrl))
+                    }
+                    !stream.muxedVideoUrl.isNullOrBlank() -> {
+                        mediaSourceFactory.createMediaSource(buildItem(track.id, stream.muxedVideoUrl))
                     }
                     else -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.audioUrl))
@@ -1008,6 +1126,8 @@ class PlaybackManager(
 
     private fun evaluateAutoMix(pos: Long, dur: Long, isWebEngine: Boolean) {
         val ui = _state.value
+        // Never crossfade/mix during video playback so video tracks stay clean and isolated
+        if (ui.playbackMode == PlaybackMode.VIDEO) return
         val crossfadeMs = ui.crossfadeSeconds * 1000L
         val hasNextTrack = ui.queue.size > 1 &&
             (ui.currentIndex + 1 < ui.queue.size || ui.repeatMode == RepeatMode.ALL || ui.shuffleEnabled)
@@ -1038,10 +1158,12 @@ class PlaybackManager(
             while (isActive) {
                 if (_state.value.usingWebEngine) break
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                val dur = exoPlayer.duration.takeIf { it > 0L } ?: _state.value.durationMs
-                _state.update { it.copy(positionMs = pos, durationMs = dur) }
+                val dur = exoPlayer.duration.takeIf { it > 0L }
+                    ?: _progress.value.durationMs.takeIf { it > 0L }
+                    ?: _state.value.durationMs
+                _progress.value = PlaybackProgress(positionMs = pos, durationMs = dur)
                 evaluateAutoMix(pos, dur, isWebEngine = false)
-                delay(250L)
+                delay(350L)
             }
         }
     }
@@ -1053,12 +1175,14 @@ class PlaybackManager(
 
     fun release() {
         stopProgressTicker()
+        cancelExoBufferingWatchdog()
         sleepTimerJob?.cancel()
         resolveJob?.cancel()
         videoLookupJob?.cancel()
         lyricsJob?.cancel()
         fadeInJob?.cancel()
         embedRecoveryJob?.cancel()
+        prefetchJob?.cancel()
         exoPlayer.removeListener(playerListener)
         webPlayerController.setListener(null)
         webPlayerController.release()

@@ -1,12 +1,12 @@
 package com.peecock.ymusic.ui.components
 
 import android.graphics.Color as AndroidColor
-import android.view.TextureView
+import android.view.SurfaceView
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,12 +16,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Hd
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -38,8 +41,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
@@ -50,9 +55,11 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
+import com.peecock.ymusic.R
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.player.YouTubeWebPlayerController
 import okhttp3.OkHttpClient
@@ -75,19 +82,32 @@ fun VideoPlayerSurface(
     ambientVideoIsFullLength: Boolean = false,
     isResolvingVideo: Boolean = false,
     positionMs: Long = 0L,
+    isFullscreen: Boolean = false,
+    onToggleFullscreen: (() -> Unit)? = null,
+    onSeekBy: ((Long) -> Unit)? = null,
     onVideoCandidateFailed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val useAmbientVideo = !usingWebEngine && !hasFullVideoStream && !ambientVideoUrl.isNullOrBlank()
 
-    var attachedMainTexture by remember { mutableStateOf<TextureView?>(null) }
-    var attachedAmbientTexture by remember { mutableStateOf<TextureView?>(null) }
+    var attachedMainSurface by remember { mutableStateOf<SurfaceView?>(null) }
+    var attachedAmbientSurface by remember { mutableStateOf<SurfaceView?>(null) }
     var attachedWebContainer by remember { mutableStateOf<FrameLayout?>(null) }
 
     var ambientVideoFailed by remember(ambientVideoUrl) { mutableStateOf(false) }
     var ambientRenderedFirstFrame by remember(ambientVideoUrl) { mutableStateOf(false) }
-    var mainRenderedFirstFrame by remember(hasFullVideoStream) { mutableStateOf(false) }
-    var videoAspectRatio by remember(ambientVideoUrl, hasFullVideoStream) { mutableFloatStateOf(16f / 9f) }
+    var mainRenderedFirstFrame by remember(thumbnailUrl, hasFullVideoStream) {
+        mutableStateOf(hasFullVideoStream && exoPlayer.videoSize.width > 0)
+    }
+    var videoAspectRatio by remember(ambientVideoUrl, hasFullVideoStream, thumbnailUrl) {
+        val currentSize = exoPlayer.videoSize
+        val initialRatio = if (hasFullVideoStream && currentSize.width > 0 && currentSize.height > 0) {
+            (currentSize.width.toFloat() * currentSize.pixelWidthHeightRatio) / currentSize.height.toFloat()
+        } else {
+            16f / 9f
+        }
+        mutableFloatStateOf(initialRatio)
+    }
 
     val ambientPlayer = remember(ambientVideoUrl, useAmbientVideo) {
         if (useAmbientVideo && !ambientVideoUrl.isNullOrBlank()) {
@@ -105,16 +125,22 @@ fun VideoPlayerSurface(
                     }
                 val mediaSourceFactory = DefaultMediaSourceFactory(context.applicationContext)
                     .setDataSourceFactory(dataSourceFactory)
+                val renderersFactory = DefaultRenderersFactory(context.applicationContext)
+                    .setEnableDecoderFallback(true)
 
                 val itemBuilder = MediaItem.Builder().setUri(ambientVideoUrl)
                 if (ambientVideoUrl.contains(".m3u8", ignoreCase = true)) {
                     itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
                 }
 
-                ExoPlayer.Builder(context.applicationContext)
+                ExoPlayer.Builder(context.applicationContext, renderersFactory)
                     .setMediaSourceFactory(mediaSourceFactory)
                     .build()
                     .apply {
+                        // Completely disable audio track decoding on ambient video so it NEVER mixes with main audio
+                        trackSelectionParameters = trackSelectionParameters.buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                            .build()
                         volume = 0f
                         repeatMode = Player.REPEAT_MODE_ONE
                         videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
@@ -130,6 +156,19 @@ fun VideoPlayerSurface(
 
     LaunchedEffect(ambientPlayer, isPlaying) {
         ambientPlayer?.playWhenReady = isPlaying
+    }
+
+    // Keep ambient video drift-synced if ever active
+    LaunchedEffect(ambientPlayer, positionMs, ambientVideoIsFullLength) {
+        val player = ambientPlayer ?: return@LaunchedEffect
+        if (!ambientVideoIsFullLength) return@LaunchedEffect
+        val dur = player.duration
+        if (dur > 10_000L && player.playbackState == Player.STATE_READY) {
+            val target = positionMs % dur
+            if (kotlin.math.abs(player.currentPosition - target) > 850L) {
+                runCatching { player.seekTo(target) }
+            }
+        }
     }
 
     DisposableEffect(ambientPlayer) {
@@ -166,11 +205,15 @@ fun VideoPlayerSurface(
         }
         ambientPlayer?.addListener(listener)
         onDispose {
-            ambientPlayer?.removeListener(listener)
-            attachedAmbientTexture?.let { texture ->
-                runCatching { ambientPlayer?.clearVideoTextureView(texture) }
+            runCatching {
+                ambientPlayer?.playWhenReady = false
+                ambientPlayer?.pause()
+                ambientPlayer?.removeListener(listener)
             }
-            attachedAmbientTexture = null
+            attachedAmbientSurface?.let { surface ->
+                runCatching { ambientPlayer?.clearVideoSurfaceView(surface) }
+            }
+            attachedAmbientSurface = null
             runCatching { ambientPlayer?.release() }
         }
     }
@@ -194,10 +237,10 @@ fun VideoPlayerSurface(
         exoPlayer.addListener(mainListener)
         onDispose {
             exoPlayer.removeListener(mainListener)
-            attachedMainTexture?.let { texture ->
-                runCatching { exoPlayer.clearVideoTextureView(texture) }
+            attachedMainSurface?.let { surface ->
+                runCatching { exoPlayer.clearVideoSurfaceView(surface) }
             }
-            attachedMainTexture = null
+            attachedMainSurface = null
             attachedWebContainer?.let { container ->
                 webPlayerController.detachVisibleVideoContainer(container)
             }
@@ -210,23 +253,29 @@ fun VideoPlayerSurface(
         (isPlaying && useAmbientVideo && ambientPlayer != null && !ambientRenderedFirstFrame && !ambientVideoFailed) ||
         (isPlaying && !usingWebEngine && hasFullVideoStream && !mainRenderedFirstFrame)
 
-    Box(
-        modifier = modifier
+    val showArtworkOverlay = when {
+        usingWebEngine -> false
+        useAmbientVideo && ambientPlayer != null && !ambientVideoFailed -> !ambientRenderedFirstFrame
+        hasFullVideoStream -> !mainRenderedFirstFrame
+        else -> true
+    }
+
+    val containerShape = if (isFullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(22.dp)
+    val sizeModifier = if (isFullscreen) {
+        modifier.fillMaxSize()
+    } else {
+        modifier
             .fillMaxWidth()
             .aspectRatio(16f / 9f)
-            .clip(RoundedCornerShape(22.dp))
+    }
+
+    Box(
+        modifier = sizeModifier
+            .clip(containerShape)
             .background(Color.Black)
-            .testTag("video_player_surface"),
+            .testTag(if (isFullscreen) "video_player_fullscreen_surface" else "video_player_surface"),
         contentAlignment = Alignment.Center
     ) {
-        // Fallback artwork underneath while first video frame decodes
-        TrackArtwork(
-            url = thumbnailUrl,
-            contentDescription = "Video thumbnail",
-            cornerRadius = 22.dp,
-            modifier = Modifier.fillMaxSize()
-        )
-
         when {
             usingWebEngine -> {
                 AndroidView(
@@ -252,32 +301,43 @@ fun VideoPlayerSurface(
             }
 
             useAmbientVideo && ambientPlayer != null && !ambientVideoFailed -> {
-                key(ambientVideoUrl) {
+                key(ambientVideoUrl, isFullscreen) {
                     var boundPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
                     AndroidView(
                         factory = { ctx ->
                             AspectRatioFrameLayout(ctx).apply {
-                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                resizeMode = if (isFullscreen) {
+                                    AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                } else {
+                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                }
                                 setAspectRatio(videoAspectRatio)
-                                val tv = TextureView(ctx).apply {
+                                // SurfaceView bypasses OpenGL TextureView EGL_PROTECTED_CONTENT queries
+                                // and renders smoothly via direct BufferQueue overlays.
+                                val sv = SurfaceView(ctx).apply {
                                     layoutParams = FrameLayout.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
                                 }
-                                addView(tv)
-                                attachedAmbientTexture = tv
+                                addView(sv)
+                                attachedAmbientSurface = sv
                                 boundPlayer = ambientPlayer
-                                ambientPlayer.setVideoTextureView(tv)
+                                ambientPlayer.setVideoSurfaceView(sv)
                             }
                         },
                         update = { container ->
+                            container.resizeMode = if (isFullscreen) {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            } else {
+                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            }
                             container.setAspectRatio(videoAspectRatio)
-                            val tv = container.getChildAt(0) as? TextureView
-                            if (tv != null && (attachedAmbientTexture !== tv || boundPlayer !== ambientPlayer)) {
-                                attachedAmbientTexture = tv
+                            val sv = container.getChildAt(0) as? SurfaceView
+                            if (sv != null && (attachedAmbientSurface !== sv || boundPlayer !== ambientPlayer)) {
+                                attachedAmbientSurface = sv
                                 boundPlayer = ambientPlayer
-                                ambientPlayer.setVideoTextureView(tv)
+                                ambientPlayer.setVideoSurfaceView(sv)
                             }
                         },
                         modifier = Modifier.fillMaxSize()
@@ -286,44 +346,72 @@ fun VideoPlayerSurface(
             }
 
             hasFullVideoStream -> {
-                AndroidView(
-                    factory = { ctx ->
-                        AspectRatioFrameLayout(ctx).apply {
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            setAspectRatio(videoAspectRatio)
-                            val tv = TextureView(ctx).apply {
-                                layoutParams = FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
+                key(isFullscreen) {
+                    AndroidView(
+                        factory = { ctx ->
+                            AspectRatioFrameLayout(ctx).apply {
+                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                setAspectRatio(videoAspectRatio)
+                                // SurfaceView avoids TextureView EGL_emulation attribute errors and
+                                // gives hardware-overlay 60fps video playback on real Android devices.
+                                val sv = SurfaceView(ctx).apply {
+                                    layoutParams = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                }
+                                addView(sv)
+                                attachedMainSurface = sv
+                                exoPlayer.setVideoSurfaceView(sv)
                             }
-                            addView(tv)
-                            attachedMainTexture = tv
-                            exoPlayer.setVideoTextureView(tv)
-                        }
-                    },
-                    update = { container ->
-                        container.setAspectRatio(videoAspectRatio)
-                        val tv = container.getChildAt(0) as? TextureView
-                        if (tv != null && attachedMainTexture !== tv) {
-                            attachedMainTexture = tv
-                            exoPlayer.setVideoTextureView(tv)
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                        },
+                        update = { container ->
+                            container.setAspectRatio(videoAspectRatio)
+                            val sv = container.getChildAt(0) as? SurfaceView
+                            if (sv != null && attachedMainSurface !== sv) {
+                                attachedMainSurface = sv
+                                exoPlayer.setVideoSurfaceView(sv)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
 
-        // Transparent tap layer to smoothly play/pause without leaving the app
+        // Cover SurfaceView with crisp artwork only until the first decoded video frame renders
+        if (showArtworkOverlay) {
+            TrackArtwork(
+                url = thumbnailUrl,
+                contentDescription = "Video thumbnail",
+                cornerRadius = if (isFullscreen) 0.dp else 22.dp,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Transparent gesture layer: single tap toggles play/pause (or overlay in fullscreen);
+        // double-tap left/right rewinds or forwards 10 seconds
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .clickable(onClick = onTogglePlayPause)
+                .pointerInput(onTogglePlayPause, onSeekBy) {
+                    detectTapGestures(
+                        onTap = { onTogglePlayPause() },
+                        onDoubleTap = { offset ->
+                            if (onSeekBy != null) {
+                                if (offset.x < size.width / 2f) {
+                                    onSeekBy(-10_000L)
+                                } else {
+                                    onSeekBy(10_000L)
+                                }
+                            }
+                        }
+                    )
+                }
         )
 
-        // Resolution badge
-        if (!resolutionLabel.isNullOrBlank()) {
+        // Resolution badge (hidden in fullscreen when parent renders its own HUD)
+        if (!isFullscreen && !resolutionLabel.isNullOrBlank()) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = Color.Black.copy(alpha = 0.65f),
@@ -351,13 +439,36 @@ fun VideoPlayerSurface(
             }
         }
 
+        // Fullscreen toggle button (48dp touch target) in inline video view
+        if (!isFullscreen && onToggleFullscreen != null) {
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.62f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+            ) {
+                IconButton(
+                    onClick = onToggleFullscreen,
+                    modifier = Modifier.testTag("video_fullscreen_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fullscreen,
+                        contentDescription = stringResource(R.string.cd_fullscreen),
+                        tint = Color.White,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+
         if (showLoadingSpinner) {
             CircularProgressIndicator(
                 color = MaterialTheme.colorScheme.primary,
                 strokeWidth = 3.dp,
                 modifier = Modifier.size(38.dp)
             )
-        } else if (!isPlaying) {
+        } else if (!isPlaying && !isFullscreen) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = Color.Black.copy(alpha = 0.6f),
