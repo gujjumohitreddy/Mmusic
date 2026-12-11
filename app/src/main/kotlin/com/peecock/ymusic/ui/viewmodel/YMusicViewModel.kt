@@ -3,9 +3,13 @@ package com.peecock.ymusic.ui.viewmodel
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.peecock.ymusic.data.download.MediaDownloadManager
+import com.peecock.ymusic.data.model.ActiveDownloadTask
+import com.peecock.ymusic.data.model.AudioDownloadFormat
 import com.peecock.ymusic.data.model.AudioQuality
 import com.peecock.ymusic.data.model.ContentCountries
 import com.peecock.ymusic.data.model.ContentCountry
+import com.peecock.ymusic.data.model.DownloadedMedia
 import com.peecock.ymusic.data.model.EqualizerPreset
 import com.peecock.ymusic.data.model.MoodCategories
 import com.peecock.ymusic.data.model.MoodCategory
@@ -15,6 +19,7 @@ import com.peecock.ymusic.data.model.PlaylistSummary
 import com.peecock.ymusic.data.model.SearchFilter
 import com.peecock.ymusic.data.model.ThemeMode
 import com.peecock.ymusic.data.model.Track
+import com.peecock.ymusic.data.model.VideoDownloadQuality
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import com.peecock.ymusic.data.repository.MusicRepository
 import com.peecock.ymusic.player.EqualizerUiState
@@ -54,7 +59,8 @@ data class SearchUiState(
 class YMusicViewModel(
     private val appContext: Context,
     private val repository: MusicRepository,
-    val playbackManager: PlaybackManager
+    val playbackManager: PlaybackManager,
+    private val downloadManager: MediaDownloadManager
 ) : ViewModel() {
 
     private val prefs by lazy {
@@ -114,6 +120,23 @@ class YMusicViewModel(
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
             initialValue = emptyList()
         )
+
+    val downloads: StateFlow<List<DownloadedMedia>> = repository.downloads
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
+    val downloadedTrackIds: StateFlow<Set<String>> = downloads
+        .map { list -> list.mapTo(HashSet()) { it.trackId } }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptySet()
+        )
+
+    val activeDownloads: StateFlow<Map<String, ActiveDownloadTask>> = downloadManager.activeDownloads
 
     private var homeJob: Job? = null
     private var searchJob: Job? = null
@@ -366,6 +389,39 @@ class YMusicViewModel(
     fun setAudioQuality(quality: AudioQuality) {
         playbackManager.setAudioQuality(quality)
         showMessage("Quality set to ${quality.label}")
+    }
+
+    fun downloadAudio(track: Track, format: AudioDownloadFormat) {
+        showMessage("Downloading \"${track.title}\" (${format.badge})…")
+        downloadManager.downloadAudio(track, format) { result ->
+            result.onSuccess { saved ->
+                showMessage("Saved \"${saved.title}\" (${format.badge})")
+            }.onFailure { err ->
+                showMessage("Download failed: ${err.localizedMessage ?: "Try again"}")
+            }
+        }
+    }
+
+    fun downloadVideo(track: Track, quality: VideoDownloadQuality) {
+        showMessage("Downloading \"${track.title}\" (${quality.badge})…")
+        downloadManager.downloadVideo(track, quality) { result ->
+            result.onSuccess { saved ->
+                showMessage("Saved \"${saved.title}\" (${saved.formatLabel})")
+            }.onFailure { err ->
+                showMessage("Video download failed: ${err.localizedMessage ?: "Try again"}")
+            }
+        }
+    }
+
+    fun playDownloadedMedia(item: DownloadedMedia) {
+        playbackManager.playDownloadedMedia(item)
+    }
+
+    fun deleteDownload(item: DownloadedMedia) {
+        viewModelScope.launch {
+            downloadManager.deleteDownload(item)
+            showMessage("Removed \"${item.title}\" from downloads")
+        }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {

@@ -1,129 +1,106 @@
+<div align="center">
+  <img src="app/src/main/res/drawable/ic_mmusic_foreground.png" alt="MohiMusic Icon" width="110" />
 
-## yMusic Apk - Download Latest Music App for Android
+  <h1>MohiMusic</h1>
 
-yMusic APk is a powerful and user-friendly music streaming application that supports multiple languages, offers a modern interface, and includes essential features such as background play. It's designed to provide a seamless experience for music lovers worldwide.
+  <p>
+    <strong>A modern, smooth Android Hi-Fi Audio &amp; HD Music Video Player — built for Indian &amp; global music lovers, with zero sign-in required.</strong>
+  </p>
 
-### [YMusic APK](https://ymusicapk.cc)
+  <p>
+    <a href="../../releases/latest/download/MohiMusic-latest.apk">
+      <img src="https://img.shields.io/badge/Download_APK-MohiMusic--latest.apk-7C6BFF?style=for-the-badge&logo=android&logoColor=white" alt="Download MohiMusic APK" />
+    </a>
+    <a href="../../releases">
+      <img src="https://img.shields.io/badge/GitHub-Releases-181717?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Releases" />
+    </a>
+    <a href="../../actions">
+      <img src="https://img.shields.io/badge/Auto_Build-GitHub_Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white" alt="GitHub Actions" />
+    </a>
+  </p>
 
----
-
-## Features
-
-- **Multilingual Support**: Enjoy your favorite songs in various languages, providing a diverse music experience for users from different regions.
-- **User-Friendly Interface**: Intuitive and easy-to-navigate design for a smooth and enjoyable user experience.
-- **Background Play**: Continue listening to music while using other apps or even when the screen is off.
-- **Offline Mode**: Download music for offline listening and enjoy your favorite tracks without an internet connection.
-- **High-Quality Streaming**: Experience crisp and clear music with high-quality audio streaming.
-- **Custom Playlists**: Create and manage your personalized playlists to organize your favorite songs.
-- **Lightweight and Fast**: A lightweight app designed to offer high performance even on low-spec devices.
-* **Offline Mode**: Download music for offline listening and enjoy your favorite tracks without an internet connection. Similarly, users who prefer offline reading can use [epubreaderpro.com](https://www.epubreaderpro.com) to access and read EPUB ebooks conveniently online on all devices.
-
----
-
-## Installation Guide
-
-### 1. Android
-#### Steps to Install via APK:
-1. **Download the APK**: Get the latest APK from the [official website](https://ymusicapk.cc)
-2. **Allow App Installation from Unknown Sources**:
-   - Go to Android settings → Security → Enable "Install from Unknown Sources."
-3. **Install the APK**: Open the downloaded APK and follow the prompts to install it.
-4. **Launch the App**: Start yMusic from your home screen and enjoy streaming.
-
-#### Steps to Build from Source:
-1. **Install Android Studio**: Download and install [Android Studio](https://developer.android.com/studio).
-2. **Clone the Repository**:
-   ```bash
-   git clone https://github.com/geekeie/ymusic.git
-   ```
-3. **Open the Project**: Open the project in Android Studio.
-4. **Build the APK**: Click on **Build** → **Build APK(s)** to generate the APK file.
-5. **Install the APK on Your Device**: Use Android Studio or transfer the APK to your device and install manually.
+  <p>
+    <img src="https://img.shields.io/badge/Platform-Android%206.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 6.0+" />
+    <img src="https://img.shields.io/badge/Kotlin-2.0-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
+    <img src="https://img.shields.io/badge/UI-Jetpack%20Compose%20M3-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
+    <img src="https://img.shields.io/badge/Media-Media3%20ExoPlayer-00BCD4?style=flat-square" alt="Media3 ExoPlayer" />
+  </p>
+</div>
 
 ---
 
-### 2. Linux
-#### Steps to Build from Source:
-1. **Install Prerequisites**:
-   ```bash
-   sudo apt update
-   sudo apt install openjdk-11-jdk android-sdk
-   ```
-2. **Clone the Repository**:
-   ```bash
-   git clone https://github.com/geekeie/ymusic.git
-   cd ymusic-app
-   ```
-3. **Build the APK**:
-   ```bash
-   ./gradlew build
-   ```
-4. **Install the APK**:
-   - Use `adb` to install the APK:
-   ```bash
-   adb install path-to-apk
-   ```
+## About MohiMusic
+
+**MohiMusic** is a fast, privacy-first music and 4K/HD music video player for Android crafted with **Kotlin**, **Jetpack Compose (Material 3)**, and **Media3 ExoPlayer**. Designed for effortless daily listening, it delivers instant 320 kbps Hi-Fi audio, smooth HD/4K music video playback, offline downloads (**FLAC Lossless**, **WAV**, **AAC**, **Opus**, and **Video up to 4K 2160p**), synced lyrics, and a studio-grade 5-band equalizer — completely free of sign-in walls or account setup.
 
 ---
 
-### 3. Termux (Android Terminal Emulator)
-#### Steps to Build in Termux:
-1. **Install Prerequisites**:
-   ```bash
-   pkg update
-   pkg install git openjdk-11 gradle
-   ```
-2. **Clone the Repository**:
-   ```bash
-   git clone https://github.com/yourusername/ymusic-app.git
-   cd ymusic-app
-   ```
-3. **Build the APK**:
-   ```bash
-   ./gradlew build
-   ```
-4. **Install the APK**:
-   - Transfer the APK and install using `adb` or manually on your device.
+## Direct APK Download
+
+- **Direct APK Link (Latest Build):** [Download MohiMusic-latest.apk](../../releases/latest/download/MohiMusic-latest.apk)
+- **All Builds & Release Notes:** [View GitHub Releases](../../releases)
+- **Build Workflow Status:** [View GitHub Actions](../../actions)
+
+### How to Install on Android
+
+1. Tap **[Download MohiMusic-latest.apk](../../releases/latest/download/MohiMusic-latest.apk)** above.
+2. Open the downloaded `.apk` file on your Android phone.
+3. If prompted, allow installation from your browser or file manager, then tap **Install**.
+4. Open **MohiMusic** and start playing immediately — no login or signup needed.
 
 ---
 
-### 4. Windows
-#### Steps to Build from Source:
-1. **Install Android Studio**: Download [Android Studio](https://developer.android.com/studio).
-2. **Install JDK**: Install Java Development Kit (JDK) from [here](https://www.oracle.com/java/technologies/javase-jdk11-downloads.html).
-3. **Clone the Repository**:
-   ```bash
-   git clone https://github.com/geekeie/ymusic.git
-   ```
-4. **Open the Project**: Open yMusic in Android Studio.
-5. **Build the APK**: Click on **Build** → **Build APK(s)**.
-6. **Install the APK**: Use Android Studio or transfer the APK to your device to install.
+## Screenshots
+
+<div align="center">
+  <table>
+    <tr>
+      <td align="center"><strong>Home &amp; Indian Discovery</strong></td>
+      <td align="center"><strong>Hi-Fi Audio Player</strong></td>
+      <td align="center"><strong>HD Video &amp; Audio Lab EQ</strong></td>
+    </tr>
+    <tr>
+      <td><img src="src/assets/images/mohimusic_home_clean_1796966607554.jpg" alt="MohiMusic Home Screen" width="240" /></td>
+      <td><img src="src/assets/images/mohimusic_player_clean_1796966606604.jpg" alt="MohiMusic Now Playing Screen" width="240" /></td>
+      <td><img src="src/assets/images/mohimusic_video_eq_1796966577230.jpg" alt="MohiMusic Video Player and Equalizer" width="240" /></td>
+    </tr>
+  </table>
+</div>
 
 ---
 
-## Technologies Used
+## Key Features
 
-- **Kotlin** for Android development.
-- **Node.js** for backend services.
-- **SQLite** for offline music storage.
-- **Gradle** for building the project.
+- **Hi-Fi Audio & HD Music Videos**: Stream full-length high-bitrate audio (up to 320 kbps AAC) and switch seamlessly between **Audio**, **HD Video**, and **Synced Lyrics** without interrupting playback.
+- **Offline Downloads (FLAC, WAV, AAC, Opus & 4K Video)**: Download any song in **FLAC Lossless (`.flac`)**, **WAV Studio PCM (`.wav`)**, **Hi-Fi AAC 320 kbps (`.m4a`)**, **Opus Hi-Res (`.webm`)**, **160 kbps**, or **96 kbps** — and download music videos up to **4K Ultra HD (2160p)**, **2K (1440p)**, **1080p**, **720p**, or **480p** directly into your Library **Downloads** tab and device `Music/MohiMusic` / `Movies/MohiMusic` folders.
+- **India First + Multi-Country Discovery**: Curated Indian home feed (**Bollywood**, **Telugu & Tamil**, **Punjabi & Desi Beats**, and **Indian Music Videos**) by default, with a built-in country picker to add US, UK, Korea, Japan, Pakistan, Latin, and more anytime.
+- **Audio Lab & 5-Band Equalizer**: Fine-tune 60 Hz – 14 kHz frequency bands, enable **Bass Boost**, or choose instant presets (*Mornye Hi-Fi*, *Bass Boost*, *Vocal Clarity*, *Acoustic*, *Electronic*, *Late Night*).
+- **AutoMix & Background Playback**: Smooth crossfade transitions between tracks, full background media service controls, playback speed selector, and built-in sleep timer.
+- **Synced Lyrics & Quote Sharing**: Live time-synced scrolling lyrics with tap-to-seek and one-tap lyric quote sharing.
+- **Zero Sign-In & Local Library**: Save favorites, downloads, custom playlists, and browse your listening & search history privately on-device with Room database storage.
+- **Adaptive Themes**: Choose between **Mornye Dark**, **AMOLED Black**, and **Mornye Light** across phones, foldables, and tablets.
+
+---
+
+## Tech Stack
+
+- **Language**: Kotlin + Coroutines & Flow
+- **UI**: Jetpack Compose, Material Design 3, Navigation Compose, Coil
+- **Playback**: AndroidX Media3 (`ExoPlayer`, HLS, `MediaSessionService`, OkHttp DataSource)
+- **Offline Encoding & Muxing**: Android `MediaCodec`, `MediaMuxer`, and RFC 9639 FLAC / RIFF WAV encoders
+- **Networking**: Ktor Client (OkHttp engine) + Kotlinx Serialization
+- **Storage**: Room Database (Favorites, Playlists, Offline Downloads, Listening & Search History)
 
 ---
 
-## Contributing
+## Build From Source
 
-We welcome contributions to improve yMusic! To contribute:
+```bash
+./gradlew :app:assembleDebug
+```
 
-1. Fork the repository.
-2. Create a new branch for your feature or bug fix.
-3. Commit your changes.
-4. Submit a pull request.
+The generated APK will be located at:
 
----
-## Useful Resources
-
-* Android Studio: https://developer.android.com/studio
-* Java JDK: https://www.oracle.com/java/
-* EPUB Reader: https://www.epubreaderpro.com
-
----
+```text
+app/build/outputs/apk/debug/app-debug.apk
+```

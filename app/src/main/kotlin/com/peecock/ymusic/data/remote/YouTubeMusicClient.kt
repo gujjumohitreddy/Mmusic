@@ -450,9 +450,10 @@ class YouTubeMusicClient {
     suspend fun resolveMediaStream(
         videoId: String,
         quality: AudioQuality = AudioQuality.AUTO,
-        skipClients: Set<String> = emptySet()
+        skipClients: Set<String> = emptySet(),
+        maxVideoHeight: Int? = null
     ): Result<ResolvedMediaStream> = withContext(Dispatchers.IO) {
-        val cacheKey = "${videoId}_${quality.name}"
+        val cacheKey = "${videoId}_${quality.name}_${maxVideoHeight ?: 0}"
         if (skipClients.isEmpty()) {
             val cached = streamCache[cacheKey]
             if (cached != null && System.currentTimeMillis() < cached.expiresAtMs) {
@@ -462,8 +463,8 @@ class YouTubeMusicClient {
 
         val visitor = withTimeoutOrNull(2_000L) { getOrFetchVisitorData() }
 
-        // Fast bounded parallel direct-stream check (~3.5s max) so playback starts immediately
-        // via ExoPlayer when available, or hands off instantly to the built-in YouTube engine.
+        // Fast bounded parallel direct-stream check (~3.8s max) so playback starts immediately
+        // via ExoPlayer when available, or hands off cleanly to fallback engines.
         val resolved = withTimeoutOrNull(3_800L) {
             coroutineScope {
                 val activeProfiles = playerProfiles
@@ -474,7 +475,7 @@ class YouTubeMusicClient {
                     invidiousInstances.take(3).map { instance ->
                         async {
                             runCatching {
-                                resolveViaInvidious(instance, videoId, quality)
+                                resolveViaInvidious(instance, videoId, quality, maxVideoHeight)
                             }.getOrNull()
                         }
                     }
@@ -486,7 +487,7 @@ class YouTubeMusicClient {
                     pipedInstances.take(3).map { instance ->
                         async {
                             runCatching {
-                                resolveViaPiped(instance, videoId, quality)
+                                resolveViaPiped(instance, videoId, quality, maxVideoHeight)
                             }.getOrNull()
                         }
                     }
@@ -497,7 +498,7 @@ class YouTubeMusicClient {
                 val tasks = activeProfiles.map { profile ->
                     async {
                         runCatching {
-                            resolveViaInnerTubeProfile(videoId, profile, visitor, quality)
+                            resolveViaInnerTubeProfile(videoId, profile, visitor, quality, maxVideoHeight)
                         }.getOrNull()
                     }
                 } + invTasks + pipedTasks
@@ -580,7 +581,8 @@ class YouTubeMusicClient {
         videoId: String,
         profile: InnerTubeClientProfile,
         visitorData: String?,
-        quality: AudioQuality
+        quality: AudioQuality,
+        maxVideoHeight: Int? = null
     ): ResolvedMediaStream? {
         val payload = buildJsonObject {
             put("context", profile.buildContext(visitorData))
@@ -607,7 +609,8 @@ class YouTubeMusicClient {
             streamingData = streamingData,
             quality = quality,
             userAgent = profile.userAgent,
-            sourceClient = profile.label
+            sourceClient = profile.label,
+            maxVideoHeight = maxVideoHeight
         )
     }
 
@@ -615,7 +618,8 @@ class YouTubeMusicClient {
         streamingData: JsonObject,
         quality: AudioQuality,
         userAgent: String?,
-        sourceClient: String
+        sourceClient: String,
+        maxVideoHeight: Int? = null
     ): ResolvedMediaStream? {
         val adaptiveFormats = streamingData["adaptiveFormats"]?.jsonArray.orEmpty()
         val progressiveFormats = streamingData["formats"]?.jsonArray.orEmpty()
@@ -670,8 +674,8 @@ class YouTubeMusicClient {
         }
 
         val bestAudio = if (audioCandidates.isNotEmpty()) pickBestAudio(audioCandidates, quality) else null
-        val bestAdaptiveVideo = if (videoCandidates.isNotEmpty()) pickBestVideo(videoCandidates, quality) else null
-        val bestMuxedVideo = if (muxedCandidates.isNotEmpty()) pickBestVideo(muxedCandidates, quality) else null
+        val bestAdaptiveVideo = if (videoCandidates.isNotEmpty()) pickBestVideo(videoCandidates, quality, maxVideoHeight) else null
+        val bestMuxedVideo = if (muxedCandidates.isNotEmpty()) pickBestVideo(muxedCandidates, quality, maxVideoHeight) else null
 
         val primaryAudioUrl = bestAudio?.url
             ?: bestMuxedVideo?.url
@@ -708,7 +712,8 @@ class YouTubeMusicClient {
     private suspend fun resolveViaInvidious(
         instance: String,
         videoId: String,
-        quality: AudioQuality
+        quality: AudioQuality,
+        maxVideoHeight: Int? = null
     ): ResolvedMediaStream? {
         val response = fastStreamClient.get("$instance/api/v1/videos/$videoId") {
             parameter("local", "true")
@@ -762,8 +767,8 @@ class YouTubeMusicClient {
         }
 
         val bestAudio = if (audioCandidates.isNotEmpty()) pickBestAudio(audioCandidates, quality) else null
-        val bestVideo = if (videoCandidates.isNotEmpty()) pickBestVideo(videoCandidates, quality) else null
-        val bestMuxed = if (muxedCandidates.isNotEmpty()) pickBestVideo(muxedCandidates, quality) else null
+        val bestVideo = if (videoCandidates.isNotEmpty()) pickBestVideo(videoCandidates, quality, maxVideoHeight) else null
+        val bestMuxed = if (muxedCandidates.isNotEmpty()) pickBestVideo(muxedCandidates, quality, maxVideoHeight) else null
 
         val primaryAudio = bestAudio?.url ?: bestMuxed?.url ?: hlsUrl ?: return null
         val kbps = ((bestAudio?.bitrate ?: 128_000) / 1000).coerceAtLeast(64)
@@ -783,7 +788,8 @@ class YouTubeMusicClient {
     private suspend fun resolveViaPiped(
         instance: String,
         videoId: String,
-        quality: AudioQuality
+        quality: AudioQuality,
+        maxVideoHeight: Int? = null
     ): ResolvedMediaStream? {
         val response = fastStreamClient.get("$instance/streams/$videoId") {
             header("User-Agent", WEB_USER_AGENT)
@@ -821,8 +827,8 @@ class YouTubeMusicClient {
         val muxedVideos = allVideos.filterNot { it.second }.map { it.first }
 
         val bestAudio = if (audioCandidates.isNotEmpty()) pickBestAudio(audioCandidates, quality) else null
-        val bestVideo = if (adaptiveVideos.isNotEmpty()) pickBestVideo(adaptiveVideos, quality) else null
-        val bestMuxed = if (muxedVideos.isNotEmpty()) pickBestVideo(muxedVideos, quality) else null
+        val bestVideo = if (adaptiveVideos.isNotEmpty()) pickBestVideo(adaptiveVideos, quality, maxVideoHeight) else null
+        val bestMuxed = if (muxedVideos.isNotEmpty()) pickBestVideo(muxedVideos, quality, maxVideoHeight) else null
 
         val primaryAudio = bestAudio?.url ?: bestMuxed?.url ?: hlsUrl ?: return null
         val kbps = ((bestAudio?.bitrate ?: 128_000) / 1000).coerceAtLeast(64)
@@ -872,16 +878,19 @@ class YouTubeMusicClient {
 
     private fun pickBestVideo(
         candidates: List<VideoCandidate>,
-        quality: AudioQuality
+        quality: AudioQuality,
+        maxHeightOverride: Int? = null
     ): VideoCandidate {
         val avcPool = candidates.filter { it.isAvc }.ifEmpty { candidates }
-        val maxHeight = when (quality) {
-            AudioQuality.HIGH -> 1080
-            AudioQuality.AUTO -> 720
-            AudioQuality.LOW -> 360
+        val maxHeight = maxHeightOverride ?: when (quality) {
+            AudioQuality.HIGH -> 2160
+            AudioQuality.AUTO -> 1080
+            AudioQuality.LOW -> 480
         }
-        val withinCap = avcPool.filter { it.height in 1..maxHeight }
-        val pool = withinCap.ifEmpty { avcPool }
+        val preferAnyCodecForUhd = maxHeight > 1080
+        val basePool = if (preferAnyCodecForUhd) candidates else avcPool
+        val withinCap = basePool.filter { it.height in 1..maxHeight }
+        val pool = withinCap.ifEmpty { basePool }
         return pool.maxWith(compareBy<VideoCandidate> { it.height }.thenBy { it.bitrate })
     }
 

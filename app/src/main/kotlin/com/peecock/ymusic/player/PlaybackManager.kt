@@ -12,6 +12,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -20,6 +21,8 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.peecock.ymusic.data.model.AudioQuality
+import com.peecock.ymusic.data.model.DownloadMediaType
+import com.peecock.ymusic.data.model.DownloadedMedia
 import com.peecock.ymusic.data.model.LyricsResult
 import com.peecock.ymusic.data.model.PlaybackMode
 import com.peecock.ymusic.data.model.RepeatMode
@@ -27,6 +30,7 @@ import com.peecock.ymusic.data.model.ResolvedMediaStream
 import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import com.peecock.ymusic.data.repository.MusicRepository
+import java.io.File
 import com.peecock.ymusic.service.PlayerService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -334,6 +338,74 @@ class PlaybackManager(
                 }
             }
         }
+    }
+
+    fun playDownloadedMedia(item: DownloadedMedia) {
+        val localFile = File(item.filePath)
+        val track = item.toTrack()
+        if (!localFile.exists() || localFile.length() == 0L) {
+            playTrack(
+                track = track,
+                queue = listOf(track),
+                preferredMode = if (item.mediaType == DownloadMediaType.VIDEO) PlaybackMode.VIDEO else PlaybackMode.AUDIO
+            )
+            return
+        }
+
+        ensureServiceSessionBound()
+        resolveJob?.cancel()
+        videoLookupJob?.cancel()
+        embedRecoveryJob?.cancel()
+        failedClientsForTrack.clear()
+        blockedWebVideoIds.clear()
+        usedDirectWatchForTrack = false
+        autoMixTriggeredForTrackId = null
+        webPlayerController.stopAndMute()
+
+        val isVideoFile = item.mediaType == DownloadMediaType.VIDEO
+        val targetMode = if (isVideoFile) PlaybackMode.VIDEO else PlaybackMode.AUDIO
+        val fileUri = Uri.fromFile(localFile).toString()
+        val localStream = ResolvedMediaStream(
+            audioUrl = fileUri,
+            muxedVideoUrl = if (isVideoFile) fileUri else null,
+            audioCodecLabel = "Offline • ${item.formatLabel}",
+            videoResolutionLabel = if (isVideoFile) item.formatLabel else null,
+            sourceClient = "LOCAL_DOWNLOAD"
+        )
+        activeStream = localStream
+
+        _state.update {
+            it.copy(
+                currentTrack = track,
+                queue = listOf(track),
+                currentIndex = 0,
+                positionMs = 0L,
+                durationMs = track.durationMs,
+                playbackMode = targetMode,
+                usingWebEngine = false,
+                isResolvingStream = false,
+                isBuffering = true,
+                audioCodecLabel = localStream.audioCodecLabel,
+                videoResolutionLabel = localStream.videoResolutionLabel,
+                hasVideoStream = isVideoFile,
+                hasFullVideoStream = isVideoFile,
+                ambientVideoUrl = null,
+                fallbackVideoUrls = emptyList(),
+                ambientVideoIsFullLength = false,
+                isResolvingVideo = false,
+                errorMessage = null
+            )
+        }
+        loadLyricsForTrack(track)
+        scope.launch { runCatching { repository.recordPlayback(track) } }
+        prepareMediaSource(
+            track = track,
+            stream = localStream,
+            mode = targetMode,
+            seekPositionMs = 0L,
+            playImmediately = true,
+            fadeIn = false
+        )
     }
 
     fun playQueueAt(index: Int, fadeIn: Boolean = false) {
@@ -644,6 +716,53 @@ class PlaybackManager(
         resolveJob = scope.launch {
             val quality = _state.value.audioQuality
             val preferFullVideo = _state.value.playbackMode == PlaybackMode.VIDEO
+
+            // Prefer saved offline file when available for instant zero-buffering playback
+            if ("LOCAL_DOWNLOAD" !in failedClientsForTrack) {
+                val localDownload = runCatching {
+                    repository.findLocalDownloadForTrack(track.id, preferVideo = preferFullVideo)
+                }.getOrNull()
+                if (localDownload != null) {
+                    val file = File(localDownload.filePath)
+                    if (file.exists() && file.length() > 0L) {
+                        val isVideoFile = localDownload.mediaType == DownloadMediaType.VIDEO
+                        val fileUri = Uri.fromFile(file).toString()
+                        val localStream = ResolvedMediaStream(
+                            audioUrl = fileUri,
+                            muxedVideoUrl = if (isVideoFile) fileUri else null,
+                            audioCodecLabel = "Offline • ${localDownload.formatLabel}",
+                            videoResolutionLabel = if (isVideoFile) localDownload.formatLabel else null,
+                            sourceClient = "LOCAL_DOWNLOAD"
+                        )
+                        webPlayerController.stopAndMute()
+                        activeStream = localStream
+                        _state.update {
+                            it.copy(
+                                usingWebEngine = false,
+                                audioCodecLabel = localStream.audioCodecLabel,
+                                videoResolutionLabel = localStream.videoResolutionLabel,
+                                hasVideoStream = isVideoFile,
+                                hasFullVideoStream = isVideoFile,
+                                ambientVideoUrl = null,
+                                fallbackVideoUrls = emptyList(),
+                                ambientVideoIsFullLength = false,
+                                isResolvingVideo = false,
+                                errorMessage = null
+                            )
+                        }
+                        prepareMediaSource(
+                            track = track,
+                            stream = localStream,
+                            mode = if (isVideoFile && preferFullVideo) PlaybackMode.VIDEO else PlaybackMode.AUDIO,
+                            seekPositionMs = resumePositionMs,
+                            playImmediately = true,
+                            fadeIn = fadeIn
+                        )
+                        return@launch
+                    }
+                }
+            }
+
             val streamResult = repository.resolveMediaStream(
                 track = track,
                 quality = quality,
@@ -779,13 +898,14 @@ class PlaybackManager(
         fadeIn: Boolean = false
     ) {
         val ua = stream.userAgent ?: YouTubeMusicClient.ANDROID_VR_USER_AGENT
-        val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
+        val httpDataSourceFactory = OkHttpDataSource.Factory(okHttpClient)
             .setUserAgent(ua)
             .apply {
                 if (stream.sourceClient == "DAILYMOTION") {
                     setDefaultRequestProperties(mapOf("Referer" to "https://www.dailymotion.com/"))
                 }
             }
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
         val mediaSourceFactory = DefaultMediaSourceFactory(context)
             .setDataSourceFactory(dataSourceFactory)
 

@@ -475,7 +475,7 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.width(14.dp))
                     Column {
                         Text(
-                            text = "Mmusic ${BuildConfig.VERSION_NAME}",
+                            text = "MohiMusic ${BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(

@@ -16,7 +16,7 @@ android {
         targetSdk = 35
         versionCode = 5
         versionName = "5.0"
-        manifestPlaceholders["appName"] = "Mmusic"
+        manifestPlaceholders["appName"] = "MohiMusic"
     }
 
     buildFeatures {
@@ -26,14 +26,14 @@ android {
 
     buildTypes {
         debug {
-            manifestPlaceholders["appName"] = "Mmusic"
+            manifestPlaceholders["appName"] = "MohiMusic"
         }
 
         release {
             vcsInfo.include = false
             isMinifyEnabled = true
             isShrinkResources = true
-            manifestPlaceholders["appName"] = "Mmusic"
+            manifestPlaceholders["appName"] = "MohiMusic"
             signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

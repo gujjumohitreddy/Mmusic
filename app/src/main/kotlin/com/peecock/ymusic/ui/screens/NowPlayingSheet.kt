@@ -41,6 +41,8 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -116,6 +118,8 @@ fun NowPlayingOverlay(
     okHttpClient: OkHttpClient,
     webPlayerController: YouTubeWebPlayerController,
     isFavorite: Boolean,
+    isDownloaded: Boolean,
+    isDownloading: Boolean,
     onCollapse: () -> Unit,
     onPlayPause: () -> Unit,
     onSkipNext: () -> Unit,
@@ -129,6 +133,7 @@ fun NowPlayingOverlay(
     onOpenEqualizer: () -> Unit,
     onToggleFavorite: (Track) -> Unit,
     onAddToPlaylist: (Track) -> Unit,
+    onDownloadClick: (Track) -> Unit,
     onRetryStream: () -> Unit,
     onPlayQueueIndex: (Int) -> Unit,
     onRemoveQueueIndex: (Int) -> Unit
@@ -439,6 +444,29 @@ fun NowPlayingOverlay(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+
+                IconButton(
+                    onClick = { onDownloadClick(track) },
+                    modifier = Modifier.testTag("now_playing_download")
+                ) {
+                    if (isDownloading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isDownloaded) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                            contentDescription = stringResource(R.string.cd_download),
+                            tint = if (isDownloaded) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
                 }
 
                 IconButton(

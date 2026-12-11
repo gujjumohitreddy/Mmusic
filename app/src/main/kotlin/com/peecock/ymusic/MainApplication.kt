@@ -8,6 +8,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.peecock.ymusic.data.download.MediaDownloadManager
 import com.peecock.ymusic.data.local.YMusicDatabase
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
@@ -49,6 +50,14 @@ class MainApplication : Application() {
             lyricsClient = LyricsClient(),
             jioSaavnClient = JioSaavnClient(videoStreamClient),
             videoStreamClient = videoStreamClient
+        )
+    }
+
+    val downloadManager: MediaDownloadManager by lazy {
+        MediaDownloadManager(
+            context = this,
+            okHttpClient = mediaOkHttpClient,
+            repository = repository
         )
     }
 

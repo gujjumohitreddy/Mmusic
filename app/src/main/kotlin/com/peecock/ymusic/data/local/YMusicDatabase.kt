@@ -12,6 +12,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import com.peecock.ymusic.data.model.DownloadMediaType
+import com.peecock.ymusic.data.model.DownloadedMedia
 import com.peecock.ymusic.data.model.PlaylistSummary
 import com.peecock.ymusic.data.model.Track
 import kotlinx.coroutines.flow.Flow
@@ -116,6 +118,41 @@ data class SearchHistoryEntity(
     val searchedAt: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "downloaded_media")
+data class DownloadedMediaEntity(
+    @PrimaryKey val id: String,
+    val trackId: String,
+    val title: String,
+    val artist: String,
+    val album: String? = null,
+    val durationText: String? = null,
+    val durationMs: Long = 0L,
+    val thumbnailUrl: String,
+    val mediaType: String,
+    val formatLabel: String,
+    val fileExtension: String,
+    val filePath: String,
+    val fileSizeBytes: Long = 0L,
+    val downloadedAt: Long = System.currentTimeMillis()
+) {
+    fun toDomain(): DownloadedMedia = DownloadedMedia(
+        id = id,
+        trackId = trackId,
+        title = title,
+        artist = artist,
+        album = album,
+        durationText = durationText,
+        durationMs = durationMs,
+        thumbnailUrl = thumbnailUrl,
+        mediaType = runCatching { DownloadMediaType.valueOf(mediaType) }.getOrDefault(DownloadMediaType.AUDIO),
+        formatLabel = formatLabel,
+        fileExtension = fileExtension,
+        filePath = filePath,
+        fileSizeBytes = fileSizeBytes,
+        downloadedAt = downloadedAt
+    )
+}
+
 data class PlaylistRow(
     val id: String,
     val name: String,
@@ -201,6 +238,21 @@ interface MusicLibraryDao {
 
     @Query("DELETE FROM search_history")
     suspend fun clearSearchHistory()
+
+    @Query("SELECT * FROM downloaded_media ORDER BY downloadedAt DESC")
+    fun observeDownloads(): Flow<List<DownloadedMediaEntity>>
+
+    @Query("SELECT * FROM downloaded_media WHERE trackId = :trackId ORDER BY downloadedAt DESC")
+    suspend fun getDownloadsForTrack(trackId: String): List<DownloadedMediaEntity>
+
+    @Query("SELECT * FROM downloaded_media WHERE id = :id LIMIT 1")
+    suspend fun getDownloadById(id: String): DownloadedMediaEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDownload(entity: DownloadedMediaEntity)
+
+    @Query("DELETE FROM downloaded_media WHERE id = :id")
+    suspend fun deleteDownload(id: String)
 }
 
 @Database(
@@ -209,9 +261,10 @@ interface MusicLibraryDao {
         HistorySongEntity::class,
         PlaylistEntity::class,
         PlaylistSongEntity::class,
-        SearchHistoryEntity::class
+        SearchHistoryEntity::class,
+        DownloadedMediaEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class YMusicDatabase : RoomDatabase() {

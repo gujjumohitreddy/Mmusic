@@ -1,10 +1,14 @@
 package com.peecock.ymusic
 
+import com.peecock.ymusic.data.download.AudioLosslessTranscoder
+import com.peecock.ymusic.data.download.MediaDownloadManager
+import com.peecock.ymusic.data.model.AudioDownloadFormat
 import com.peecock.ymusic.data.model.ContentCountries
 import com.peecock.ymusic.data.model.EqualizerPresets
 import com.peecock.ymusic.data.model.PlaybackMode
 import com.peecock.ymusic.data.model.ResolvedMediaStream
 import com.peecock.ymusic.data.model.ThemeMode
+import com.peecock.ymusic.data.model.VideoDownloadQuality
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
 import com.peecock.ymusic.data.remote.VideoStreamClient
@@ -16,6 +20,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
@@ -128,5 +133,62 @@ class YMusicAppTest {
         assertTrue(candidate?.isHls == true)
         assertTrue(candidate?.isFullLength == true)
         assertEquals("DAILYMOTION", candidate?.source)
+    }
+
+    @Test
+    fun losslessFlacAndWavEncodersProduceValidStandardHeaders() {
+        val sampleCount = 512
+        val channels = 2
+        val pcm = ByteArray(sampleCount * channels * 2) { idx -> (idx * 17 and 0xFF).toByte() }
+
+        val flacOut = ByteArrayOutputStream()
+        AudioLosslessTranscoder.writePcm16AsFlac(pcm, sampleRate = 44100, channels = channels, out = flacOut)
+        val flacBytes = flacOut.toByteArray()
+        assertEquals("fLaC", String(flacBytes, 0, 4, Charsets.US_ASCII))
+        assertEquals(0x80.toByte(), flacBytes[4]) // isLast=1, STREAMINFO=0
+        assertEquals(34, flacBytes[7].toInt() and 0xFF) // STREAMINFO length = 34
+        // First frame sync bytes at offset 4 + 4 + 34 = 42
+        assertEquals(0xFF.toByte(), flacBytes[42])
+        assertEquals(0xF8.toByte(), flacBytes[43])
+
+        val wavOut = ByteArrayOutputStream()
+        AudioLosslessTranscoder.writePcm16AsWav(pcm, sampleRate = 48000, channels = channels, out = wavOut)
+        val wavBytes = wavOut.toByteArray()
+        assertEquals("RIFF", String(wavBytes, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wavBytes, 8, 4, Charsets.US_ASCII))
+        assertEquals(44 + pcm.size, wavBytes.size)
+    }
+
+    @Test
+    fun downloadFormatsSupportFlacAnd4kHlsSelection() {
+        assertTrue(AudioDownloadFormat.entries.any { it == AudioDownloadFormat.FLAC_LOSSLESS })
+        assertTrue(AudioDownloadFormat.entries.any { it == AudioDownloadFormat.WAV_LOSSLESS })
+        assertEquals(2160, VideoDownloadQuality.UHD_4K.maxHeight)
+
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720
+            video_720p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080
+            video_1080p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160
+            video_4k.m3u8
+        """.trimIndent()
+
+        val selected4k = MediaDownloadManager.selectHlsVariantPlaylist(
+            masterUrl = "https://cdn.example.com/hls/master.m3u8",
+            playlistText = masterPlaylist,
+            maxHeight = 2160
+        )
+        assertEquals("https://cdn.example.com/hls/video_4k.m3u8", selected4k)
+
+        val selected720 = MediaDownloadManager.selectHlsVariantPlaylist(
+            masterUrl = "https://cdn.example.com/hls/master.m3u8",
+            playlistText = masterPlaylist,
+            maxHeight = 720
+        )
+        assertEquals("https://cdn.example.com/hls/video_720p.m3u8", selected720)
+        assertEquals("2.5 MB", MediaDownloadManager.formatFileSize((2.5 * 1024 * 1024).toLong()))
+        assertEquals("Kesariya - Arijit Singh", MediaDownloadManager.sanitizeFileName("Kesariya / : * - Arijit Singh"))
     }
 }

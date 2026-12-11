@@ -1,5 +1,6 @@
 package com.peecock.ymusic.data.repository
 
+import com.peecock.ymusic.data.local.DownloadedMediaEntity
 import com.peecock.ymusic.data.local.FavoriteSongEntity
 import com.peecock.ymusic.data.local.HistorySongEntity
 import com.peecock.ymusic.data.local.MusicLibraryDao
@@ -9,6 +10,8 @@ import com.peecock.ymusic.data.local.SearchHistoryEntity
 import com.peecock.ymusic.data.model.AudioQuality
 import com.peecock.ymusic.data.model.ContentCountries
 import com.peecock.ymusic.data.model.ContentCountry
+import com.peecock.ymusic.data.model.DownloadMediaType
+import com.peecock.ymusic.data.model.DownloadedMedia
 import com.peecock.ymusic.data.model.LyricsResult
 import com.peecock.ymusic.data.model.MusicSection
 import com.peecock.ymusic.data.model.PlaylistSummary
@@ -25,6 +28,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.UUID
 
 class MusicRepository(
@@ -41,6 +45,10 @@ class MusicRepository(
     val playlists: Flow<List<PlaylistSummary>> = dao.observePlaylists().map { list -> list.map { it.toSummary() } }
 
     val searchHistory: Flow<List<String>> = dao.observeSearchHistory()
+
+    val downloads: Flow<List<DownloadedMedia>> = dao.observeDownloads().map { list ->
+        list.map { it.toDomain() }
+    }
 
     fun observePlaylistSongs(playlistId: String): Flow<List<Track>> =
         dao.observePlaylistSongs(playlistId).map { list -> list.map { it.toTrack() } }
@@ -79,12 +87,13 @@ class MusicRepository(
         track: Track,
         quality: AudioQuality,
         preferFullVideo: Boolean = false,
-        skipClients: Set<String> = emptySet()
+        skipClients: Set<String> = emptySet(),
+        maxVideoHeight: Int? = null
     ): Result<ResolvedMediaStream> = coroutineScope {
         val trySaavn = "JIOSAAVN" !in skipClients
         val ytDeferred = async {
             withTimeoutOrNull(4_500L) {
-                youtubeClient.resolveMediaStream(track.id, quality, skipClients).getOrNull()
+                youtubeClient.resolveMediaStream(track.id, quality, skipClients, maxVideoHeight).getOrNull()
             }
         }
         val saavnDeferred = if (trySaavn) {
@@ -297,5 +306,42 @@ class MusicRepository(
 
     suspend fun clearSearchHistory() {
         dao.clearSearchHistory()
+    }
+
+    suspend fun saveDownload(item: DownloadedMedia) {
+        dao.upsertDownload(
+            DownloadedMediaEntity(
+                id = item.id,
+                trackId = item.trackId,
+                title = item.title,
+                artist = item.artist,
+                album = item.album,
+                durationText = item.durationText,
+                durationMs = item.durationMs,
+                thumbnailUrl = item.thumbnailUrl,
+                mediaType = item.mediaType.name,
+                formatLabel = item.formatLabel,
+                fileExtension = item.fileExtension,
+                filePath = item.filePath,
+                fileSizeBytes = item.fileSizeBytes,
+                downloadedAt = item.downloadedAt
+            )
+        )
+    }
+
+    suspend fun deleteDownload(id: String) {
+        dao.deleteDownload(id)
+    }
+
+    suspend fun findLocalDownloadForTrack(trackId: String, preferVideo: Boolean): DownloadedMedia? {
+        val entries = dao.getDownloadsForTrack(trackId)
+            .map { it.toDomain() }
+            .filter { File(it.filePath).exists() && File(it.filePath).length() > 0L }
+        if (entries.isEmpty()) return null
+        return if (preferVideo) {
+            entries.firstOrNull { it.mediaType == DownloadMediaType.VIDEO } ?: entries.first()
+        } else {
+            entries.firstOrNull { it.mediaType == DownloadMediaType.AUDIO } ?: entries.first()
+        }
     }
 }

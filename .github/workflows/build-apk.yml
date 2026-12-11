@@ -1,0 +1,57 @@
+name: Build MohiMusic APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug
+
+      - name: Prepare APK artifact
+        run: |
+          mkdir -p release-apk
+          cp app/build/outputs/apk/debug/app-debug.apk release-apk/MohiMusic-latest.apk
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MohiMusic-APK
+          path: release-apk/MohiMusic-latest.apk
+
+      - name: Publish Latest APK Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: MohiMusic Latest APK
+          body: |
+            Latest Android build of **MohiMusic**.
+
+            - **Direct APK Download:** `MohiMusic-latest.apk`
+            - Includes offline music downloads (**FLAC Lossless**, **WAV**, **AAC 320/160/96 kbps**, **Opus**) and video downloads up to **4K (2160p)**.
+            - Open the downloaded `.apk` file on your Android device and allow installation from your browser or file manager if prompted.
+          files: release-apk/MohiMusic-latest.apk
+          prerelease: false
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

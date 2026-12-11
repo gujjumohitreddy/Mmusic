@@ -34,6 +34,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.MoreVert
@@ -700,6 +701,7 @@ fun TrackOptionsBottomSheet(
     showRemoveFromPlaylist: Boolean,
     onDismiss: () -> Unit,
     onPlayAsVideo: () -> Unit,
+    onDownload: () -> Unit,
     onToggleFavorite: () -> Unit,
     onAddToQueue: () -> Unit,
     onAddToPlaylist: () -> Unit,
@@ -751,6 +753,15 @@ fun TrackOptionsBottomSheet(
                 onClick = {
                     onPlayAsVideo()
                     onDismiss()
+                }
+            )
+            SheetActionItem(
+                icon = Icons.Rounded.DownloadForOffline,
+                label = stringResource(R.string.download_audio_video),
+                tint = MaterialTheme.colorScheme.primary,
+                onClick = {
+                    onDismiss()
+                    onDownload()
                 }
             )
             SheetActionItem(

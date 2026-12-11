@@ -67,7 +67,8 @@ class MainActivity : ComponentActivity() {
                         YMusicViewModel(
                             appContext = app.applicationContext,
                             repository = app.repository,
-                            playbackManager = app.playbackManager
+                            playbackManager = app.playbackManager,
+                            downloadManager = app.downloadManager
                         )
                     }
                 }

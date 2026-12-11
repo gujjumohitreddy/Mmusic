@@ -65,10 +65,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.peecock.ymusic.R
+import com.peecock.ymusic.data.model.DownloadMediaType
 import com.peecock.ymusic.data.model.PlaybackMode
 import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.ui.components.AddToPlaylistDialog
 import com.peecock.ymusic.ui.components.CountryPickerBottomSheet
+import com.peecock.ymusic.ui.components.DownloadBottomSheet
 import com.peecock.ymusic.ui.components.EqualizerBottomSheet
 import com.peecock.ymusic.ui.components.MiniPlayerBar
 import com.peecock.ymusic.ui.components.TrackOptionsBottomSheet
@@ -132,6 +134,9 @@ fun YMusicApp(
     val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+    val downloadedTrackIds by viewModel.downloadedTrackIds.collectAsStateWithLifecycle()
+    val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
     val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
@@ -140,6 +145,7 @@ fun YMusicApp(
     var showCountrySheet by remember { mutableStateOf(false) }
     var trackMenuContext by remember { mutableStateOf<TrackMenuContext?>(null) }
     var trackForPlaylistDialog by remember { mutableStateOf<Track?>(null) }
+    var trackForDownloadSheet by remember { mutableStateOf<Track?>(null) }
 
     LaunchedEffect(snackbarMessage) {
         snackbarMessage?.let { msg ->
@@ -361,6 +367,8 @@ fun YMusicApp(
                             LibraryScreen(
                                 favorites = favorites,
                                 playlists = playlists,
+                                downloads = downloads,
+                                activeDownloads = activeDownloads.values.toList(),
                                 history = history,
                                 currentTrackId = playbackState.currentTrack?.id,
                                 favoriteIds = favoriteIds,
@@ -369,6 +377,13 @@ fun YMusicApp(
                                 onPlayTrack = { track, queue ->
                                     playAndMaybeExpand(track, queue)
                                 },
+                                onPlayDownload = { item ->
+                                    viewModel.playDownloadedMedia(item)
+                                    if (item.mediaType == DownloadMediaType.VIDEO) {
+                                        showNowPlaying = true
+                                    }
+                                },
+                                onDeleteDownload = viewModel::deleteDownload,
                                 onPlayList = viewModel::playTrackList,
                                 onToggleFavorite = viewModel::toggleFavorite,
                                 onTrackOptions = { track, playlistId ->
@@ -422,12 +437,16 @@ fun YMusicApp(
             exit = slideOutVertically(animationSpec = smoothSheetSpring) { it } + fadeOut(tween(180))
         ) {
             val currentTrack = playbackState.currentTrack
+            val isCurrentDownloading = currentTrack != null &&
+                activeDownloads.values.any { it.track.id == currentTrack.id }
             NowPlayingOverlay(
                 playbackState = playbackState,
                 exoPlayer = viewModel.playbackManager.exoPlayer,
                 okHttpClient = viewModel.playbackManager.okHttpClient,
                 webPlayerController = viewModel.playbackManager.webPlayerController,
                 isFavorite = currentTrack != null && currentTrack.id in favoriteIds,
+                isDownloaded = currentTrack != null && currentTrack.id in downloadedTrackIds,
+                isDownloading = isCurrentDownloading,
                 onCollapse = { showNowPlaying = false },
                 onPlayPause = { viewModel.playbackManager.togglePlayPause() },
                 onSkipNext = { viewModel.playbackManager.skipNext() },
@@ -441,6 +460,7 @@ fun YMusicApp(
                 onOpenEqualizer = { showEqualizerSheet = true },
                 onToggleFavorite = viewModel::toggleFavorite,
                 onAddToPlaylist = { trackForPlaylistDialog = it },
+                onDownloadClick = { trackForDownloadSheet = it },
                 onRetryStream = { viewModel.playbackManager.retryCurrentTrack() },
                 onPlayQueueIndex = { viewModel.playbackManager.playQueueAt(it) },
                 onRemoveQueueIndex = { viewModel.playbackManager.removeFromQueue(it) }
@@ -483,6 +503,9 @@ fun YMusicApp(
             onPlayAsVideo = {
                 playAndMaybeExpand(ctx.track, listOf(ctx.track), forceVideo = true)
             },
+            onDownload = {
+                trackForDownloadSheet = ctx.track
+            },
             onToggleFavorite = { viewModel.toggleFavorite(ctx.track) },
             onAddToQueue = { viewModel.addToQueue(ctx.track) },
             onAddToPlaylist = { trackForPlaylistDialog = ctx.track },
@@ -490,6 +513,18 @@ fun YMusicApp(
             onRemoveFromPlaylist = ctx.playlistId?.let { pid ->
                 { viewModel.removeSongFromPlaylist(pid, ctx.track.id) }
             }
+        )
+    }
+
+    trackForDownloadSheet?.let { track ->
+        DownloadBottomSheet(
+            track = track,
+            existingDownloads = downloads.filter { it.trackId == track.id },
+            activeDownloads = activeDownloads,
+            initialTabIsVideo = playbackState.playbackMode == PlaybackMode.VIDEO || track.isVideo,
+            onDismiss = { trackForDownloadSheet = null },
+            onSelectAudioFormat = { format -> viewModel.downloadAudio(track, format) },
+            onSelectVideoQuality = { quality -> viewModel.downloadVideo(track, quality) }
         )
     }
 

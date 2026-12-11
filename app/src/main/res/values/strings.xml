@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Mmusic</string>
+    <string name="app_name">MohiMusic</string>
     <string name="nav_home">Home</string>
     <string name="nav_search">Search</string>
     <string name="nav_library">Library</string>
@@ -26,6 +26,7 @@
     <string name="library">Library</string>
     <string name="favorites">Favorites</string>
     <string name="playlists">Playlists</string>
+    <string name="downloads">Downloads</string>
     <string name="history">History</string>
     <string name="new_playlist">New Playlist</string>
     <string name="playlist_name_hint">Playlist name</string>
@@ -39,6 +40,8 @@
     <string name="empty_favorites_subtitle">Tap the heart on any song to keep it close.</string>
     <string name="empty_playlists_title">Create your first playlist</string>
     <string name="empty_playlists_subtitle">Group songs by vibe, workout, or road trip.</string>
+    <string name="empty_downloads_title">No offline downloads yet</string>
+    <string name="empty_downloads_subtitle">Download songs in FLAC, WAV, AAC 320 or videos up to 4K to play offline.</string>
     <string name="empty_history_title">No listening history yet</string>
     <string name="empty_history_subtitle">Songs and videos you play will appear right here.</string>
 
@@ -48,6 +51,10 @@
     <string name="lyrics">Lyrics</string>
     <string name="up_next">Up Next</string>
     <string name="play_as_video">Watch Music Video</string>
+    <string name="download">Download</string>
+    <string name="download_audio_video">Download Audio / Video (FLAC &amp; 4K)</string>
+    <string name="active_downloads">Downloading</string>
+    <string name="saved_offline">Saved offline</string>
     <string name="add_to_queue">Add to Queue</string>
     <string name="add_to_playlist">Add to Playlist</string>
     <string name="start_radio">Start Radio</string>
@@ -84,5 +91,6 @@
     <string name="cd_queue">Open playback queue</string>
     <string name="cd_lyrics">Toggle lyrics view</string>
     <string name="cd_equalizer">Open audio equalizer</string>
+    <string name="cd_download">Download audio or video</string>
     <string name="cd_album_art">Track artwork</string>
 </resources>
