@@ -46,6 +46,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.ConnectionPool
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -56,12 +57,16 @@ class YouTubeMusicClient {
         isLenient = true
     }
 
+    private val sharedPool = ConnectionPool(16, 5, TimeUnit.MINUTES)
+
     private val client = HttpClient(OkHttp) {
         install(ContentNegotiation) {
             json(json)
         }
         engine {
             config {
+                connectionPool(sharedPool)
+                retryOnConnectionFailure(true)
                 connectTimeout(10, TimeUnit.SECONDS)
                 readTimeout(15, TimeUnit.SECONDS)
                 followRedirects(true)
@@ -75,6 +80,8 @@ class YouTubeMusicClient {
         }
         engine {
             config {
+                connectionPool(sharedPool)
+                retryOnConnectionFailure(true)
                 connectTimeout(3, TimeUnit.SECONDS)
                 readTimeout(4, TimeUnit.SECONDS)
                 followRedirects(true)
@@ -118,7 +125,10 @@ class YouTubeMusicClient {
         "https://yewtu.be",
         "https://inv.perditum.com",
         "https://invidious.privacyredirect.com",
-        "https://invidious.fdn.fr"
+        "https://invidious.fdn.fr",
+        "https://inv.tux.pizza",
+        "https://iv.datura.network",
+        "https://invidious.protokolla.fi"
     )
 
     private val pipedInstances = listOf(
@@ -127,7 +137,9 @@ class YouTubeMusicClient {
         "https://pipedapi.adminforge.de",
         "https://pipedapi.leptons.xyz",
         "https://pipedapi.drgns.space",
-        "https://pipedapi.r4fo.com"
+        "https://pipedapi.r4fo.com",
+        "https://pipedapi.in.projectsegfau.lt",
+        "https://pipedapi.us.projectsegfau.lt"
     )
 
     private data class InnerTubeClientProfile(
@@ -155,6 +167,29 @@ class YouTubeMusicClient {
                 clientVersion = "1.65.10",
                 userAgent = ANDROID_VR_USER_AGENT,
                 buildContext = { visitor -> androidVrContext("1.65.10", visitor) }
+            ),
+            InnerTubeClientProfile(
+                label = "ANDROID_TESTSUITE",
+                clientNameId = "30",
+                clientVersion = "1.9",
+                userAgent = ANDROID_TESTSUITE_USER_AGENT,
+                buildContext = { visitor -> androidTestsuiteContext(visitor) }
+            ),
+            InnerTubeClientProfile(
+                label = "TVHTML5",
+                clientNameId = "7",
+                clientVersion = "7.20250310.12.00",
+                userAgent = TV_USER_AGENT,
+                buildContext = { visitor -> tvHtml5Context(visitor) }
+            ),
+            InnerTubeClientProfile(
+                label = "IOS_MUSIC",
+                clientNameId = "26",
+                clientVersion = "8.05.2",
+                userAgent = IOS_MUSIC_USER_AGENT,
+                origin = "https://music.youtube.com",
+                endpoint = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+                buildContext = { visitor -> iosMusicContext(visitor) }
             ),
             InnerTubeClientProfile(
                 label = "ANDROID_VR_LEGACY",
@@ -513,14 +548,14 @@ class YouTubeMusicClient {
                 val eligibleProfiles = playerProfiles.filter { it.label !in skipClients }
                 val activeProfiles = (eligibleProfiles.filter { isSourceHealthy(it.label) }
                     .ifEmpty { eligibleProfiles })
-                    .take(6)
+                    .take(9)
 
                 val invList = if ("INVIDIOUS" !in skipClients) {
-                    (invidiousInstances.filter { isSourceHealthy(it) }.ifEmpty { invidiousInstances }).take(4)
+                    (invidiousInstances.filter { isSourceHealthy(it) }.ifEmpty { invidiousInstances }).take(5)
                 } else emptyList()
 
                 val pipedList = if ("PIPED" !in skipClients) {
-                    (pipedInstances.filter { isSourceHealthy(it) }.ifEmpty { pipedInstances }).take(4)
+                    (pipedInstances.filter { isSourceHealthy(it) }.ifEmpty { pipedInstances }).take(5)
                 } else emptyList()
 
                 val totalTasks = activeProfiles.size + invList.size + pipedList.size
@@ -668,33 +703,47 @@ class YouTubeMusicClient {
         )
     }
 
-    private suspend fun probeUrlPlayable(url: String, userAgent: String): Boolean {
-        if (!url.startsWith("http")) return false
+    private suspend fun probeUrlPlayable(url: String, userAgent: String, depth: Int = 0): Boolean {
+        if (!url.startsWith("http") || depth > 2) return false
         return runCatching {
-            withTimeoutOrNull(2_200L) {
-                if (url.contains(".m3u8", ignoreCase = true)) {
+            withTimeoutOrNull(2_400L) {
+                val isHls = url.contains(".m3u8", ignoreCase = true) ||
+                    url.contains("/manifest/hls", ignoreCase = true)
+                if (isHls) {
                     val resp = fastStreamClient.get(url) {
                         header("User-Agent", userAgent)
                     }
-                    resp.status.value in 200..299
-                } else {
-                    val rangeResp = fastStreamClient.get(url) {
-                        header("User-Agent", userAgent)
-                        header("Range", "bytes=0-1")
-                    }
-                    if (rangeResp.status.value in 200..299) {
-                        true
-                    } else if (rangeResp.status.value == 416) {
-                        val headResp = fastStreamClient.head(url) {
-                            header("User-Agent", userAgent)
-                        }
-                        headResp.status.value in 200..299
+                    if (resp.status.value !in 200..299) return@withTimeoutOrNull false
+                    val body = resp.bodyAsText()
+                    val firstEntry = NewPipeStreamClient.extractFirstHlsEntryUrl(url, body)
+                        ?: return@withTimeoutOrNull false
+                    if ((firstEntry.contains(".m3u8", ignoreCase = true) || firstEntry.contains("/manifest/hls", ignoreCase = true)) && depth < 2) {
+                        probeUrlPlayable(firstEntry, userAgent, depth + 1)
                     } else {
-                        false
+                        probeDirectByteRange(firstEntry, userAgent)
                     }
+                } else {
+                    probeDirectByteRange(url, userAgent)
                 }
             }
         }.getOrNull() == true
+    }
+
+    private suspend fun probeDirectByteRange(url: String, userAgent: String): Boolean {
+        val rangeResp = fastStreamClient.get(url) {
+            header("User-Agent", userAgent)
+            header("Range", "bytes=0-1")
+        }
+        return if (rangeResp.status.value in 200..299) {
+            true
+        } else if (rangeResp.status.value == 416 || rangeResp.status.value == 405) {
+            val headResp = fastStreamClient.head(url) {
+                header("User-Agent", userAgent)
+            }
+            headResp.status.value in 200..299
+        } else {
+            false
+        }
     }
 
     private suspend fun getOrFetchVisitorData(): String? {
@@ -898,10 +947,16 @@ class YouTubeMusicClient {
 
         fun normalizeUrl(raw: String?): String? {
             if (raw.isNullOrBlank()) return null
-            return when {
+            val resolved = when {
                 raw.startsWith("http://") || raw.startsWith("https://") -> raw
                 raw.startsWith("/") -> "$instance$raw"
-                else -> null
+                else -> return null
+            }
+            return if (resolved.startsWith(instance) && !resolved.contains("local=true")) {
+                val sep = if (resolved.contains("?")) "&" else "?"
+                "${resolved}${sep}local=true"
+            } else {
+                resolved
             }
         }
 
@@ -918,7 +973,13 @@ class YouTubeMusicClient {
                 ?: obj["bitrate"]?.jsonPrimitive?.intOrNull
                 ?: 128_000
             val codec = if (type.contains("opus", true)) "OPUS" else "AAC"
-            AudioCandidate(url = url, bitrate = bitrate, codec = codec, preferBoost = if (type.contains("mp4", true)) 1 else 0)
+            val localBoost = if (url.startsWith(instance)) 2 else 0
+            AudioCandidate(
+                url = url,
+                bitrate = bitrate,
+                codec = codec,
+                preferBoost = localBoost + if (type.contains("mp4", true)) 1 else 0
+            )
         }
 
         val videoCandidates = adaptive.mapNotNull { elem ->
@@ -944,16 +1005,21 @@ class YouTubeMusicClient {
         val bestVideo = if (videoCandidates.isNotEmpty()) pickBestVideo(videoCandidates, quality, maxVideoHeight) else null
         val bestMuxed = if (muxedCandidates.isNotEmpty()) pickBestVideo(muxedCandidates, quality, maxVideoHeight) else null
 
-        val primaryAudio = bestAudio?.url ?: bestMuxed?.url ?: hlsUrl ?: return null
+        // IP-independent Invidious local proxy fallback endpoints when direct googlevideo URLs are missing
+        val proxiedAudioFallback = "$instance/latest_version?id=$videoId&itag=140&local=true"
+        val proxiedMuxedFallback = "$instance/latest_version?id=$videoId&itag=18&local=true"
+
+        val primaryAudio = bestAudio?.url ?: bestMuxed?.url ?: hlsUrl ?: proxiedAudioFallback
+        val resolvedMuxed = bestMuxed?.url ?: proxiedMuxedFallback
         val kbps = ((bestAudio?.bitrate ?: 128_000) / 1000).coerceAtLeast(64)
         return ResolvedMediaStream(
             audioUrl = primaryAudio,
             videoUrl = bestVideo?.url,
-            muxedVideoUrl = bestMuxed?.url,
+            muxedVideoUrl = resolvedMuxed,
             hlsManifestUrl = hlsUrl,
             audioCodecLabel = "${bestAudio?.codec ?: "AAC"} • $kbps kbps",
             audioBitrateKbps = kbps,
-            videoResolutionLabel = (bestVideo?.height ?: bestMuxed?.height)?.takeIf { it > 0 }?.let { "${it}p" },
+            videoResolutionLabel = (bestVideo?.height ?: bestMuxed?.height)?.takeIf { it > 0 }?.let { "${it}p" } ?: "360p",
             userAgent = WEB_USER_AGENT,
             sourceClient = "INVIDIOUS"
         )
@@ -1096,13 +1162,16 @@ class YouTubeMusicClient {
         strictRelevance: Boolean = false
     ): List<Track> = coroutineScope {
         val visitor = withTimeoutOrNull(1_000L) { getOrFetchVisitorData() }
+        val lowerQ = query.lowercase()
+        val hasMusicCue = MUSIC_QUERY_CUES.any { Regex("\\b${Regex.escape(it)}\\b").containsMatchIn(lowerQ) }
 
         if (strictRelevance && filter == SearchFilter.VIDEOS) {
             val ytMusicDeferred = async {
                 runCatching { executeInnerTubeSearch(query, filter.params, regionCode, visitor) }.getOrDefault(emptyList())
             }
+            val webVideoQuery = if (hasMusicCue) query else "$query official video song"
             val ytWebDeferred = async {
-                runCatching { searchYouTubeWeb(query, regionCode, visitor) }.getOrDefault(emptyList())
+                runCatching { searchYouTubeWeb(webVideoQuery, regionCode, visitor) }.getOrDefault(emptyList())
             }
             val combined = (ytMusicDeferred.await() + ytWebDeferred.await())
                 .map { it.copy(isVideo = true) }
@@ -1126,8 +1195,8 @@ class YouTubeMusicClient {
         }
 
         val rankedPrimary = rankAndFilterSearchResults(query, mapped, filter)
-        // If YouTube Music returned fewer than 4 strong matches for the song name,
-        // supplement with standard YouTube search so regional & movie songs are always found accurately
+        // If YouTube Music returned fewer than 4 strong matches for the song or movie name,
+        // supplement with standard YouTube search tuned strictly for songs
         val strongCount = rankedPrimary.count { track ->
             computeSearchRelevance(query, track, filter).strongMatch
         }
@@ -1135,10 +1204,20 @@ class YouTubeMusicClient {
             return@coroutineScope rankedPrimary.take(30)
         }
 
-        val webQuery = if (filter == SearchFilter.VIDEOS) query else "$query song"
+        val webQuery = when {
+            filter == SearchFilter.VIDEOS -> if (hasMusicCue) query else "$query official video song"
+            hasMusicCue -> query
+            else -> "$query full song"
+        }
         val ytWebTracks = runCatching {
             withTimeoutOrNull(3_000L) { searchYouTubeWeb(webQuery, regionCode, visitor) }
         }.getOrNull().orEmpty()
+            .filter { track ->
+                // Filter out shorts (< 45s) and full movies/podcasts (> 15m) unless explicitly requested
+                val wantsLong = LONG_MIX_QUERY_TERMS.any { lowerQ.contains(it) }
+                val dur = track.durationMs
+                dur == 0L || (dur >= 45_000L && (wantsLong || dur <= 15L * 60L * 1000L))
+            }
             .map { if (filter == SearchFilter.VIDEOS) it.copy(isVideo = true) else it }
 
         val merged = (rankedPrimary + ytWebTracks).distinctBy { it.id }
@@ -1562,11 +1641,14 @@ class YouTubeMusicClient {
             ?.get("text")?.let(::extractRunsText)
             ?: return null
 
-        val secondColRuns = flexColumns.getOrNull(1)?.jsonObject
+        val secondColRunObjects = flexColumns.getOrNull(1)?.jsonObject
             ?.get("musicResponsiveListItemFlexColumnRenderer")?.jsonObject
             ?.get("text")?.jsonObject
             ?.get("runs")?.jsonArray.orEmpty()
-            .mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull?.trim() }
+            .mapNotNull { it as? JsonObject }
+
+        val secondColRuns = secondColRunObjects
+            .mapNotNull { it["text"]?.jsonPrimitive?.contentOrNull?.trim() }
             .filter { it.isNotEmpty() && it != "•" && it != "·" }
 
         // Never treat Albums, Artists, Playlists, or Podcasts as playable song rows
@@ -1586,15 +1668,44 @@ class YouTubeMusicClient {
                 ?.get("musicResponsiveListItemFixedColumnRenderer")?.jsonObject
                 ?.get("text")?.let(::extractRunsText)
 
-        val cleanedMeta = secondColRuns.filterNot {
-            durationRegex.matches(it) ||
-                it.equals("Song", ignoreCase = true) ||
-                it.equals("Video", ignoreCase = true) ||
-                it.contains("plays", ignoreCase = true) ||
-                it.contains("views", ignoreCase = true)
+        // Extract exact artist(s) & album/movie soundtrack using YouTube Music pageType metadata
+        val parsedArtists = mutableListOf<String>()
+        var parsedAlbum: String? = null
+        val fallbackMeta = mutableListOf<String>()
+
+        for (runObj in secondColRunObjects) {
+            val text = runObj["text"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (text.isEmpty() ||
+                text == "•" || text == "·" || text == "," || text == "&" || text == "-" ||
+                durationRegex.matches(text) ||
+                text.equals("Song", ignoreCase = true) ||
+                text.equals("Video", ignoreCase = true) ||
+                text.contains("plays", ignoreCase = true) ||
+                text.contains("views", ignoreCase = true)
+            ) {
+                continue
+            }
+            val pageType = runObj["navigationEndpoint"]?.jsonObject
+                ?.get("browseEndpoint")?.jsonObject
+                ?.get("browseEndpointContextSupportedConfigs")?.jsonObject
+                ?.get("browseEndpointContextMusicConfig")?.jsonObject
+                ?.get("pageType")?.jsonPrimitive?.contentOrNull
+
+            when (pageType) {
+                "MUSIC_PAGE_TYPE_ALBUM" -> if (parsedAlbum == null) parsedAlbum = text
+                "MUSIC_PAGE_TYPE_ARTIST", "MUSIC_PAGE_TYPE_USER_CHANNEL" -> parsedArtists.add(text)
+                else -> fallbackMeta.add(text)
+            }
         }
-        val artist = cleanedMeta.firstOrNull() ?: "Unknown Artist"
-        val album = cleanedMeta.getOrNull(1)
+
+        val artist = when {
+            parsedArtists.isNotEmpty() -> parsedArtists.distinct().joinToString(", ")
+            fallbackMeta.isNotEmpty() -> fallbackMeta.first()
+            else -> "Unknown Artist"
+        }
+        val album = parsedAlbum ?: fallbackMeta.lastOrNull()?.takeIf { candidate ->
+            !candidate.equals(artist, ignoreCase = true) && parsedArtists.none { it.equals(candidate, ignoreCase = true) }
+        }
         val thumb = extractBestThumbnail(
             item["thumbnail"]?.jsonObject?.get("musicThumbnailRenderer")?.jsonObject?.get("thumbnail")
         ) ?: Track.defaultThumbnailUrl(videoId)
@@ -1808,6 +1919,45 @@ class YouTubeMusicClient {
         }
     }
 
+    private fun androidTestsuiteContext(visitorData: String?): JsonObject = buildJsonObject {
+        putJsonObject("client") {
+            put("clientName", "ANDROID_TESTSUITE")
+            put("clientVersion", "1.9")
+            put("deviceMake", "Google")
+            put("deviceModel", "Pixel 8 Pro")
+            put("osName", "Android")
+            put("osVersion", "14")
+            put("androidSdkVersion", 34)
+            put("hl", "en")
+            put("gl", ContentCountries.DEFAULT_CODE)
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+        }
+    }
+
+    private fun tvHtml5Context(visitorData: String?): JsonObject = buildJsonObject {
+        putJsonObject("client") {
+            put("clientName", "TVHTML5")
+            put("clientVersion", "7.20250310.12.00")
+            put("hl", "en")
+            put("gl", ContentCountries.DEFAULT_CODE)
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+        }
+    }
+
+    private fun iosMusicContext(visitorData: String?): JsonObject = buildJsonObject {
+        putJsonObject("client") {
+            put("clientName", "IOS_MUSIC")
+            put("clientVersion", "8.05.2")
+            put("deviceMake", "Apple")
+            put("deviceModel", "iPhone16,2")
+            put("osName", "iPhone")
+            put("osVersion", "18.3.2.22D82")
+            put("hl", "en")
+            put("gl", ContentCountries.DEFAULT_CODE)
+            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+        }
+    }
+
     private fun webEmbeddedContext(visitorData: String?): JsonObject = buildJsonObject {
         putJsonObject("client") {
             put("clientName", "WEB_EMBEDDED_PLAYER")
@@ -1830,8 +1980,12 @@ class YouTubeMusicClient {
             "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
         const val ANDROID_VR_LEGACY_USER_AGENT =
             "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        const val ANDROID_TESTSUITE_USER_AGENT =
+            "com.google.android.youtube/1.9 (Linux; U; Android 14; en_US; Pixel 8 Pro Build/UQ1A.240205.004) gzip"
         const val IOS_USER_AGENT =
             "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        const val IOS_MUSIC_USER_AGENT =
+            "com.google.ios.youtubemusic/8.05.2 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
         const val ANDROID_USER_AGENT =
             "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Pro Build/UQ1A.240205.004) gzip"
         const val ANDROID_MUSIC_USER_AGENT =
@@ -1876,12 +2030,28 @@ class YouTubeMusicClient {
 
         private val SEARCH_STOPWORDS = setOf(
             "the", "and", "for", "from", "song", "songs", "full", "video", "audio",
-            "official", "music", "hd", "4k", "new", "latest", "best", "hit", "hits"
+            "official", "music", "hd", "4k", "new", "latest", "best", "hit", "hits",
+            "movie", "film", "ost", "soundtrack", "lyrical", "lyrics"
+        )
+
+        private val MUSIC_QUERY_CUES = setOf(
+            "song", "songs", "video", "music", "audio", "lyrical", "lyrics",
+            "ost", "theme", "bgm", "soundtrack", "jukebox", "remix", "cover"
         )
 
         private val UNWANTED_VARIANT_TERMS = setOf(
             "remix", "slowed", "reverb", "lofi", "mashup", "karaoke", "8d",
             "ringtone", "status", "shorts", "reaction", "instrumental", "cover", "dj"
+        )
+
+        private val NON_MUSIC_VIDEO_TERMS = listOf(
+            "full movie", "official trailer", "movie trailer", "trailer", "teaser",
+            "comedy scene", "fight scene", "action scene", "emotional scene", "deleted scene",
+            "climax scene", "climax", "dialogue", "interview", "movie review", "review",
+            "public talk", "making of", "press meet", "pre release", "audio launch",
+            "success meet", "speech", "vlog", "episode", "news", "roast", "troll",
+            "gameplay", "whatsapp status", "short film", "behind the scenes",
+            "glimpse", "explained", "box office", "day 1 collection"
         )
 
         private val LONG_MIX_QUERY_TERMS = setOf(
@@ -1893,7 +2063,8 @@ class YouTubeMusicClient {
             val score: Int,
             val matchedTokenRatio: Float,
             val phraseMatched: Boolean,
-            val strongMatch: Boolean
+            val strongMatch: Boolean,
+            val isNonMusicSpam: Boolean = false
         )
 
         private fun normalizeSearchText(text: String): String =
@@ -1916,6 +2087,7 @@ class YouTubeMusicClient {
             val meaningfulQueryTokens = rawQueryTokens
                 .filter { it.length >= 2 && it !in SEARCH_STOPWORDS }
                 .ifEmpty { rawQueryTokens }
+            val coreQueryPhrase = meaningfulQueryTokens.joinToString(" ")
 
             val cleanTitle = JioSaavnClient.cleanTrackTitle(track.title)
             val normTitle = normalizeSearchText(cleanTitle)
@@ -1924,7 +2096,14 @@ class YouTubeMusicClient {
             val normAlbum = normalizeSearchText(track.album.orEmpty())
             val normCombined = "$normRawTitle $normArtist $normAlbum".trim()
 
+            // Flag non-music movie clips, trailers, reviews, interviews, etc. unless user explicitly asked for them
+            val rawTitleLower = track.title.lowercase()
+            val isNonMusicSpam = NON_MUSIC_VIDEO_TERMS.any { term ->
+                !normQuery.contains(term) && Regex("\\b${Regex.escape(term)}\\b").containsMatchIn(rawTitleLower)
+            }
+
             val titleTokens = normRawTitle.split(" ").filter { it.isNotBlank() }.toSet()
+            val albumTokens = normAlbum.split(" ").filter { it.isNotBlank() }.toSet()
             val combinedTokens = normCombined.split(" ").filter { it.isNotBlank() }.toSet()
 
             fun tokenMatchWeight(qToken: String, targetTokens: Set<String>): Float {
@@ -1936,29 +2115,50 @@ class YouTubeMusicClient {
             }
 
             val titleTokenWeight = meaningfulQueryTokens.sumOf { tokenMatchWeight(it, titleTokens).toDouble() }.toFloat()
+            val albumTokenWeight = meaningfulQueryTokens.sumOf { tokenMatchWeight(it, albumTokens).toDouble() }.toFloat()
             val combinedTokenWeight = meaningfulQueryTokens.sumOf { tokenMatchWeight(it, combinedTokens).toDouble() }.toFloat()
 
             val denom = meaningfulQueryTokens.size.coerceAtLeast(1).toFloat()
             val titleRatio = (titleTokenWeight / denom).coerceIn(0f, 1f)
+            val albumRatio = (albumTokenWeight / denom).coerceIn(0f, 1f)
             val combinedRatio = (combinedTokenWeight / denom).coerceIn(0f, 1f)
 
-            val exactTitle = normTitle == normQuery || normRawTitle == normQuery
-            val startsWithTitle = !exactTitle && (normTitle.startsWith(normQuery) || normRawTitle.startsWith(normQuery))
-            val containsTitlePhrase = !exactTitle && normQuery.length >= 3 &&
-                (normTitle.contains(normQuery) || normRawTitle.contains(normQuery))
-            val containsCombinedPhrase = normQuery.length >= 3 && normCombined.contains(normQuery)
-            val phraseMatched = exactTitle || startsWithTitle || containsTitlePhrase || containsCombinedPhrase
+            val exactTitle = normTitle == coreQueryPhrase || normRawTitle == normQuery || normTitle == normQuery
+            val startsWithTitle = !exactTitle && coreQueryPhrase.length >= 3 &&
+                (normTitle.startsWith(coreQueryPhrase) || normRawTitle.startsWith(coreQueryPhrase))
+            val containsTitlePhrase = !exactTitle && coreQueryPhrase.length >= 3 &&
+                (normTitle.contains(coreQueryPhrase) || normRawTitle.contains(coreQueryPhrase))
+            val albumMatched = normAlbum.isNotBlank() && coreQueryPhrase.length >= 3 &&
+                (normAlbum == coreQueryPhrase || normAlbum.contains(coreQueryPhrase) || albumRatio >= 0.85f)
+            val containsCombinedPhrase = coreQueryPhrase.length >= 3 && normCombined.contains(coreQueryPhrase)
+            val phraseMatched = exactTitle || startsWithTitle || containsTitlePhrase || albumMatched || containsCombinedPhrase
 
             var score = 0
-            if (exactTitle) score += 110
-            else if (startsWithTitle) score += 78
-            else if (containsTitlePhrase) score += 60
-            else if (containsCombinedPhrase) score += 40
+            if (exactTitle) score += 115
+            else if (startsWithTitle) score += 84
+            else if (containsTitlePhrase) score += 68
+            else if (albumMatched) score += 82
+            else if (containsCombinedPhrase) score += 46
 
-            score += (titleRatio * 42f).toInt()
-            score += (combinedRatio * 28f).toInt()
-            if (titleRatio >= 0.99f && meaningfulQueryTokens.size >= 2) score += 22
-            else if (combinedRatio >= 0.99f && meaningfulQueryTokens.size >= 2) score += 14
+            // Extra boost when a movie/album soundtrack matches the searched movie name
+            if (albumMatched && !exactTitle) score += 28
+
+            score += (titleRatio * 44f).toInt()
+            score += (albumRatio * 34f).toInt()
+            score += (combinedRatio * 26f).toInt()
+            if (titleRatio >= 0.99f && meaningfulQueryTokens.size >= 2) score += 24
+            else if (combinedRatio >= 0.99f && meaningfulQueryTokens.size >= 2) score += 18
+
+            // Prefer authentic song / video song uploads over random clips
+            if (rawTitleLower.contains("video song") || rawTitleLower.contains("official video") ||
+                rawTitleLower.contains("full song") || rawTitleLower.contains("lyrical")
+            ) {
+                score += 10
+            }
+
+            if (isNonMusicSpam) {
+                score -= 140
+            }
 
             // Penalize unwanted remix/slowed/status/cover variants unless explicitly searched
             val rawLower = "${track.title.lowercase()} ${track.artist.lowercase()}"
@@ -1966,31 +2166,35 @@ class YouTubeMusicClient {
                 val queryAsked = normQuery.contains(variant)
                 val candHas = Regex("\\b${Regex.escape(variant)}\\b").containsMatchIn(rawLower)
                 if (!queryAsked && candHas) {
-                    score -= 22
+                    score -= 26
                 }
             }
 
             // Penalize long jukeboxes/compilations/podcasts (> 12 min) unless user asked for one
             val wantsLongMix = LONG_MIX_QUERY_TERMS.any { normQuery.contains(it) }
             if (!wantsLongMix && track.durationMs > 12L * 60L * 1000L) {
-                score -= 28
+                score -= 34
             }
 
             if (filter == SearchFilter.VIDEOS && track.isVideo) {
                 score += 6
             }
 
-            val strongMatch = exactTitle ||
-                startsWithTitle ||
-                containsTitlePhrase ||
-                titleRatio >= 0.65f ||
-                combinedRatio >= 0.75f
+            val strongMatch = !isNonMusicSpam && (
+                exactTitle ||
+                    startsWithTitle ||
+                    containsTitlePhrase ||
+                    albumMatched ||
+                    titleRatio >= 0.68f ||
+                    combinedRatio >= 0.78f
+                )
 
             return SearchRelevance(
                 score = score,
                 matchedTokenRatio = combinedRatio,
                 phraseMatched = phraseMatched,
-                strongMatch = strongMatch
+                strongMatch = strongMatch,
+                isNonMusicSpam = isNonMusicSpam
             )
         }
 
@@ -2002,27 +2206,37 @@ class YouTubeMusicClient {
             val trimmed = query.trim()
             if (trimmed.isEmpty() || tracks.isEmpty()) return tracks
 
+            val normQuery = normalizeSearchText(trimmed)
+            val meaningfulCount = normQuery.split(" ")
+                .filter { it.length >= 2 && it !in SEARCH_STOPWORDS }
+                .size
+                .coerceAtLeast(1)
+            val minTokenRatio = if (meaningfulCount >= 2) 0.55f else 0.70f
+
             val scored = tracks.mapIndexed { idx, track ->
                 val rel = computeSearchRelevance(trimmed, track, filter)
                 // Preserve natural YouTube popularity order gently among genuinely matching tracks
-                val orderBonus = if (rel.matchedTokenRatio > 0f || rel.phraseMatched) {
-                    (14 - idx).coerceAtLeast(0)
+                val orderBonus = if (!rel.isNonMusicSpam && (rel.matchedTokenRatio >= minTokenRatio || rel.phraseMatched)) {
+                    (12 - idx).coerceAtLeast(0)
                 } else {
                     0
                 }
                 Triple(track, rel, rel.score + orderBonus)
             }
 
-            val strongMatches = scored.filter { it.second.strongMatch }
-            val anyMatches = scored.filter { it.second.phraseMatched || it.second.matchedTokenRatio >= 0.34f }
+            // Remove trailers, interviews, movie scenes, reviews, etc. first
+            val cleanMusic = scored.filterNot { it.second.isNonMusicSpam }.ifEmpty { scored }
+
+            val strongMatches = cleanMusic.filter { it.second.strongMatch }
+            val solidMatches = cleanMusic.filter {
+                it.second.strongMatch || it.second.phraseMatched || it.second.matchedTokenRatio >= minTokenRatio
+            }
 
             val pool = when {
-                strongMatches.size >= 4 -> scored.filter {
-                    it.second.strongMatch || it.second.matchedTokenRatio >= 0.5f || it.second.phraseMatched
-                }
-                anyMatches.isNotEmpty() -> anyMatches
+                strongMatches.size >= 3 -> solidMatches
+                solidMatches.isNotEmpty() -> solidMatches
                 // Keep top few only if zero Latin/token overlap (e.g., cross-script transliteration)
-                else -> scored.take(6)
+                else -> cleanMusic.take(6)
             }
 
             return pool

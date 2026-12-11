@@ -183,8 +183,8 @@ class PlaybackManager(
             repository.invalidateStreamCache(track.id)
         }
         val resumePos = _progress.value.positionMs.coerceAtLeast(0L)
-        // Retry up to 3 alternate verified native sources (YouTube / Invidious / Piped / JioSaavn / Dailymotion / PeerTube / Vimeo / Audius / SoundCloud / Archive)
-        if (failedClientsForTrack.size <= 3) {
+        // Retry up to 5 alternate verified native sources (NewPipeExtractor / Mornye HiFi / YouTube / Invidious / Piped / JioSaavn / Dailymotion / PeerTube / Vimeo / SoundCloud / Bandcamp / Audius / Archive)
+        if (failedClientsForTrack.size <= 5) {
             startPlaybackForTrack(
                 track = track,
                 resumePositionMs = resumePos,
@@ -206,10 +206,11 @@ class PlaybackManager(
         val trackId = _state.value.currentTrack?.id ?: return
         val startPos = exoPlayer.currentPosition.coerceAtLeast(0L)
         bufferingWatchdogJob = scope.launch {
-            delay(5_500L)
+            delay(5_000L)
             val ui = _state.value
             if (!ui.usingWebEngine &&
                 ui.currentTrack?.id == trackId &&
+                exoPlayer.playWhenReady &&
                 exoPlayer.playbackState == Player.STATE_BUFFERING &&
                 exoPlayer.currentPosition <= startPos + 250L
             ) {
@@ -961,7 +962,11 @@ class PlaybackManager(
         fadeIn: Boolean
     ) {
         stopProgressTicker()
-        runCatching { exoPlayer.stop() }
+        runCatching {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+        }
         activeStream = null
         val initialVol = if (fadeIn && _state.value.autoMixEnabled) 18 else 100
 
@@ -1040,8 +1045,8 @@ class PlaybackManager(
         val mediaSource = when (mode) {
             PlaybackMode.VIDEO -> {
                 when {
-                    // Single adaptive HLS manifest starts fastest & guarantees frame-accurate A/V sync
-                    !stream.hlsManifestUrl.isNullOrBlank() && quality != AudioQuality.HIGH -> {
+                    // Single adaptive HLS manifest scales seamlessly up to HD/4K with single-socket frame-accurate A/V sync
+                    !stream.hlsManifestUrl.isNullOrBlank() -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.hlsManifestUrl))
                     }
                     // Single muxed progressive MP4 in Auto/Data-Saver starts in <1s with locked A/V sync
@@ -1052,12 +1057,11 @@ class PlaybackManager(
                         val videoItem = buildItem("${track.id}_v", stream.videoUrl)
                         val audioItem = buildItem("${track.id}_a", stream.audioUrl)
                         MergingMediaSource(
+                            /* adjustPeriodTimeOffsets = */ true,
+                            /* clipDurations = */ true,
                             mediaSourceFactory.createMediaSource(videoItem),
                             mediaSourceFactory.createMediaSource(audioItem)
                         )
-                    }
-                    !stream.hlsManifestUrl.isNullOrBlank() -> {
-                        mediaSourceFactory.createMediaSource(buildItem(track.id, stream.hlsManifestUrl))
                     }
                     !stream.muxedVideoUrl.isNullOrBlank() -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.muxedVideoUrl))

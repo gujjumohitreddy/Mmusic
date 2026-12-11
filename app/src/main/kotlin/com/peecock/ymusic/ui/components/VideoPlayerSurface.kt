@@ -2,6 +2,8 @@ package com.peecock.ymusic.ui.components
 
 import android.graphics.Color as AndroidColor
 import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
@@ -89,9 +91,13 @@ fun VideoPlayerSurface(
 ) {
     val context = LocalContext.current
     val useAmbientVideo = !usingWebEngine && !hasFullVideoStream && !ambientVideoUrl.isNullOrBlank()
+    // Physical Android devices use TextureView for smooth 60fps Compose clipping, animations, and
+    // zero Z-order black-box glitches on OEM ROMs (ColorOS/MIUI/OneUI).
+    // Software emulators use SurfaceView to avoid host EGL_emulation attribute warnings.
+    val useSurfaceViewFallback = remember { YouTubeWebPlayerController.isSoftwareEmulator() }
 
-    var attachedMainSurface by remember { mutableStateOf<SurfaceView?>(null) }
-    var attachedAmbientSurface by remember { mutableStateOf<SurfaceView?>(null) }
+    var attachedMainView by remember { mutableStateOf<View?>(null) }
+    var attachedAmbientView by remember { mutableStateOf<View?>(null) }
     var attachedWebContainer by remember { mutableStateOf<FrameLayout?>(null) }
 
     var ambientVideoFailed by remember(ambientVideoUrl) { mutableStateOf(false) }
@@ -137,7 +143,6 @@ fun VideoPlayerSurface(
                     .setMediaSourceFactory(mediaSourceFactory)
                     .build()
                     .apply {
-                        // Completely disable audio track decoding on ambient video so it NEVER mixes with main audio
                         trackSelectionParameters = trackSelectionParameters.buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
                             .build()
@@ -210,10 +215,8 @@ fun VideoPlayerSurface(
                 ambientPlayer?.pause()
                 ambientPlayer?.removeListener(listener)
             }
-            attachedAmbientSurface?.let { surface ->
-                runCatching { ambientPlayer?.clearVideoSurfaceView(surface) }
-            }
-            attachedAmbientSurface = null
+            detachVideoView(ambientPlayer, attachedAmbientView)
+            attachedAmbientView = null
             runCatching { ambientPlayer?.release() }
         }
     }
@@ -237,10 +240,8 @@ fun VideoPlayerSurface(
         exoPlayer.addListener(mainListener)
         onDispose {
             exoPlayer.removeListener(mainListener)
-            attachedMainSurface?.let { surface ->
-                runCatching { exoPlayer.clearVideoSurfaceView(surface) }
-            }
-            attachedMainSurface = null
+            detachVideoView(exoPlayer, attachedMainView)
+            attachedMainView = null
             attachedWebContainer?.let { container ->
                 webPlayerController.detachVisibleVideoContainer(container)
             }
@@ -291,17 +292,15 @@ fun VideoPlayerSurface(
                         }
                     },
                     update = { container ->
-                        if (attachedWebContainer !== container) {
-                            attachedWebContainer = container
-                            webPlayerController.attachVisibleVideoContainer(container)
-                        }
+                        attachedWebContainer = container
+                        webPlayerController.attachVisibleVideoContainer(container)
                     },
                     modifier = Modifier.fillMaxSize()
                 )
             }
 
             useAmbientVideo && ambientPlayer != null && !ambientVideoFailed -> {
-                key(ambientVideoUrl, isFullscreen) {
+                key(ambientVideoUrl) {
                     var boundPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
                     AndroidView(
                         factory = { ctx ->
@@ -312,18 +311,11 @@ fun VideoPlayerSurface(
                                     AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                                 }
                                 setAspectRatio(videoAspectRatio)
-                                // SurfaceView bypasses OpenGL TextureView EGL_PROTECTED_CONTENT queries
-                                // and renders smoothly via direct BufferQueue overlays.
-                                val sv = SurfaceView(ctx).apply {
-                                    layoutParams = FrameLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                }
-                                addView(sv)
-                                attachedAmbientSurface = sv
+                                val videoView = createVideoOutputView(ctx, useSurfaceViewFallback)
+                                addView(videoView)
+                                attachedAmbientView = videoView
                                 boundPlayer = ambientPlayer
-                                ambientPlayer.setVideoSurfaceView(sv)
+                                attachVideoView(ambientPlayer, videoView)
                             }
                         },
                         update = { container ->
@@ -333,11 +325,11 @@ fun VideoPlayerSurface(
                                 AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                             }
                             container.setAspectRatio(videoAspectRatio)
-                            val sv = container.getChildAt(0) as? SurfaceView
-                            if (sv != null && (attachedAmbientSurface !== sv || boundPlayer !== ambientPlayer)) {
-                                attachedAmbientSurface = sv
+                            val videoView = container.getChildAt(0)
+                            if (videoView != null && (attachedAmbientView !== videoView || boundPlayer !== ambientPlayer)) {
+                                attachedAmbientView = videoView
                                 boundPlayer = ambientPlayer
-                                ambientPlayer.setVideoSurfaceView(sv)
+                                attachVideoView(ambientPlayer, videoView)
                             }
                         },
                         modifier = Modifier.fillMaxSize()
@@ -346,40 +338,32 @@ fun VideoPlayerSurface(
             }
 
             hasFullVideoStream -> {
-                key(isFullscreen) {
-                    AndroidView(
-                        factory = { ctx ->
-                            AspectRatioFrameLayout(ctx).apply {
-                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                setAspectRatio(videoAspectRatio)
-                                // SurfaceView avoids TextureView EGL_emulation attribute errors and
-                                // gives hardware-overlay 60fps video playback on real Android devices.
-                                val sv = SurfaceView(ctx).apply {
-                                    layoutParams = FrameLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.MATCH_PARENT,
-                                        ViewGroup.LayoutParams.MATCH_PARENT
-                                    )
-                                }
-                                addView(sv)
-                                attachedMainSurface = sv
-                                exoPlayer.setVideoSurfaceView(sv)
-                            }
-                        },
-                        update = { container ->
-                            container.setAspectRatio(videoAspectRatio)
-                            val sv = container.getChildAt(0) as? SurfaceView
-                            if (sv != null && attachedMainSurface !== sv) {
-                                attachedMainSurface = sv
-                                exoPlayer.setVideoSurfaceView(sv)
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
+                AndroidView(
+                    factory = { ctx ->
+                        AspectRatioFrameLayout(ctx).apply {
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            setAspectRatio(videoAspectRatio)
+                            val videoView = createVideoOutputView(ctx, useSurfaceViewFallback)
+                            addView(videoView)
+                            attachedMainView = videoView
+                            attachVideoView(exoPlayer, videoView)
+                        }
+                    },
+                    update = { container ->
+                        container.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        container.setAspectRatio(videoAspectRatio)
+                        val videoView = container.getChildAt(0)
+                        if (videoView != null && attachedMainView !== videoView) {
+                            attachedMainView = videoView
+                            attachVideoView(exoPlayer, videoView)
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
             }
         }
 
-        // Cover SurfaceView with crisp artwork only until the first decoded video frame renders
+        // Cover video surface with crisp artwork until first decoded frame renders
         if (showArtworkOverlay) {
             TrackArtwork(
                 url = thumbnailUrl,
@@ -389,7 +373,7 @@ fun VideoPlayerSurface(
             )
         }
 
-        // Transparent gesture layer: single tap toggles play/pause (or overlay in fullscreen);
+        // Transparent gesture layer: single tap toggles play/pause (or HUD in fullscreen);
         // double-tap left/right rewinds or forwards 10 seconds
         Box(
             modifier = Modifier
@@ -483,6 +467,41 @@ fun VideoPlayerSurface(
                     )
                 }
             }
+        }
+    }
+}
+
+private fun createVideoOutputView(
+    ctx: android.content.Context,
+    useSurfaceView: Boolean
+): View {
+    val lp = FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.MATCH_PARENT
+    )
+    return if (useSurfaceView) {
+        SurfaceView(ctx).apply { layoutParams = lp }
+    } else {
+        TextureView(ctx).apply {
+            isOpaque = true
+            layoutParams = lp
+        }
+    }
+}
+
+private fun attachVideoView(player: ExoPlayer, view: View) {
+    when (view) {
+        is TextureView -> player.setVideoTextureView(view)
+        is SurfaceView -> player.setVideoSurfaceView(view)
+    }
+}
+
+private fun detachVideoView(player: ExoPlayer?, view: View?) {
+    if (player == null || view == null) return
+    runCatching {
+        when (view) {
+            is TextureView -> player.clearVideoTextureView(view)
+            is SurfaceView -> player.clearVideoSurfaceView(view)
         }
     }
 }

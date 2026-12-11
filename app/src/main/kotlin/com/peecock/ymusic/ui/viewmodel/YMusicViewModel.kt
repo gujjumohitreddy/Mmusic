@@ -74,6 +74,16 @@ class YMusicViewModel(
     private val _selectedCountries = MutableStateFlow(loadSavedCountries())
     val selectedCountries: StateFlow<List<ContentCountry>> = _selectedCountries.asStateFlow()
 
+    private val _customHifiEndpoint = MutableStateFlow(
+        runCatching { prefs.getString("custom_hifi_endpoint", "") }.getOrNull().orEmpty()
+    )
+    val customHifiEndpoint: StateFlow<String> = _customHifiEndpoint.asStateFlow()
+
+    private val _customQobuzEndpoint = MutableStateFlow(
+        runCatching { prefs.getString("custom_qobuz_endpoint", "") }.getOrNull().orEmpty()
+    )
+    val customQobuzEndpoint: StateFlow<String> = _customQobuzEndpoint.asStateFlow()
+
     private val _homeState = MutableStateFlow(HomeUiState())
     val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
 
@@ -193,6 +203,20 @@ class YMusicViewModel(
     fun selectThemeMode(mode: ThemeMode) {
         _themeMode.value = mode
         runCatching { prefs.edit().putString("theme_mode", mode.name).apply() }
+    }
+
+    fun saveCustomProviderEndpoints(hifiUrl: String, qobuzUrl: String) {
+        val cleanHifi = hifiUrl.trim()
+        val cleanQobuz = qobuzUrl.trim()
+        _customHifiEndpoint.value = cleanHifi
+        _customQobuzEndpoint.value = cleanQobuz
+        runCatching {
+            prefs.edit()
+                .putString("custom_hifi_endpoint", cleanHifi)
+                .putString("custom_qobuz_endpoint", cleanQobuz)
+                .apply()
+        }
+        showMessage("Media provider endpoints saved")
     }
 
     fun selectMood(mood: MoodCategory) {

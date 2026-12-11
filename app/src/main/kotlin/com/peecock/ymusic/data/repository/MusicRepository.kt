@@ -21,6 +21,8 @@ import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.data.remote.AlternativeSourcesClient
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
+import com.peecock.ymusic.data.remote.MornyeProvidersClient
+import com.peecock.ymusic.data.remote.NewPipeStreamClient
 import com.peecock.ymusic.data.remote.ResolvedVideoCandidate
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
@@ -41,7 +43,9 @@ class MusicRepository(
     private val lyricsClient: LyricsClient,
     private val jioSaavnClient: JioSaavnClient = JioSaavnClient(),
     private val videoStreamClient: VideoStreamClient = VideoStreamClient(),
-    private val alternativeSourcesClient: AlternativeSourcesClient = AlternativeSourcesClient()
+    private val alternativeSourcesClient: AlternativeSourcesClient = AlternativeSourcesClient(),
+    private val newPipeClient: NewPipeStreamClient = NewPipeStreamClient(),
+    private val mornyeProvidersClient: MornyeProvidersClient = MornyeProvidersClient()
 ) {
     private data class CachedResolvedStream(
         val stream: ResolvedMediaStream,
@@ -137,25 +141,42 @@ class MusicRepository(
             }
         }
 
-        // VIDEO MODE: Race ALL verified single-source synchronized full-video sources in parallel:
-        //   1) Verified YouTube Direct (8 InnerTube profiles + 6 Invidious + 6 Piped) for exact track.id
+        // VIDEO MODE: Race ALL verified single-source synchronized full-video engines in parallel:
+        //   1a) NewPipeExtractor YouTube (full JS signatureCipher + n-param decryption for exact track.id)
+        //   1b) Verified YouTube Direct (11 InnerTube profiles + 9 Invidious + 8 Piped) for exact track.id
         //   2) Verified Dailymotion Full-Length HD HLS/MP4
         //   3) Verified PeerTube Federation HD HLS/MP4 (SepiaSearch)
         //   4) Verified Vimeo Official HD HLS/MP4
         if (preferFullVideo) {
-            val winner = withTimeoutOrNull(4_500L) {
+            val winner = withTimeoutOrNull(6_500L) {
                 coroutineScope {
+                    val tryNewPipeYt = "NEWPIPE_YT" !in skipClients
                     val tryDailymotion = "DAILYMOTION" !in skipClients
                     val tryPeerTube = "PEERTUBE" !in skipClients
                     val tryVimeo = "VIMEO" !in skipClients
                     val totalSources = 1 +
+                        (if (tryNewPipeYt) 1 else 0) +
                         (if (tryDailymotion) 1 else 0) +
                         (if (tryPeerTube) 1 else 0) +
                         (if (tryVimeo) 1 else 0)
                     val results = Channel<Pair<Int, ResolvedMediaStream?>>(Channel.UNLIMITED)
 
+                    if (tryNewPipeYt) {
+                        launch {
+                            val np = withTimeoutOrNull(5_800L) {
+                                newPipeClient.resolveYouTubeStream(
+                                    videoId = track.id,
+                                    quality = quality,
+                                    maxVideoHeight = maxVideoHeight,
+                                    preferFullVideo = true
+                                )?.takeIf { it.hasFullVideo }
+                            }
+                            results.trySend(1 to np)
+                        }
+                    }
+
                     launch {
-                        val yt = withTimeoutOrNull(4_100L) {
+                        val yt = withTimeoutOrNull(4_500L) {
                             youtubeClient.resolveMediaStream(
                                 videoId = track.id,
                                 quality = quality,
@@ -169,7 +190,7 @@ class MusicRepository(
 
                     if (tryDailymotion) {
                         launch {
-                            val dm = withTimeoutOrNull(3_900L) {
+                            val dm = withTimeoutOrNull(4_200L) {
                                 videoStreamClient.resolveFullLengthVideoStream(
                                     title = track.title,
                                     artist = track.artist,
@@ -182,7 +203,7 @@ class MusicRepository(
 
                     if (tryPeerTube) {
                         launch {
-                            val pt = withTimeoutOrNull(3_900L) {
+                            val pt = withTimeoutOrNull(4_200L) {
                                 alternativeSourcesClient.resolvePeerTubeStream(
                                     title = track.title,
                                     artist = track.artist,
@@ -196,7 +217,7 @@ class MusicRepository(
 
                     if (tryVimeo) {
                         launch {
-                            val vimeo = withTimeoutOrNull(3_900L) {
+                            val vimeo = withTimeoutOrNull(4_200L) {
                                 videoStreamClient.resolveVimeoVideoStream(
                                     title = track.title,
                                     artist = track.artist,
@@ -215,7 +236,7 @@ class MusicRepository(
                         val waitMs = if (bestFallback != null) {
                             (fallbackDeadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
                         } else {
-                            4_200L
+                            6_000L
                         }
                         val entry = withTimeoutOrNull(waitMs) { results.receive() }
                         if (entry == null) break
@@ -228,8 +249,8 @@ class MusicRepository(
                             }
                             if (bestFallback == null || priority < bestFallback.first) {
                                 bestFallback = priority to stream
-                                // Give YouTube exact track.id a brief 450ms head start, else start HD immediately
-                                fallbackDeadlineMs = System.currentTimeMillis() + 450L
+                                // Give exact YouTube / NewPipe a brief 700ms window, else start HD immediately
+                                fallbackDeadlineMs = System.currentTimeMillis() + 700L
                             }
                         }
                     }
@@ -250,24 +271,36 @@ class MusicRepository(
             }
         }
 
-        // AUDIO MODE: Race ALL 7 independent HTTP-verified full-length sources in parallel:
-        //   1) Verified YouTube Direct (8 InnerTube profiles + 6 Invidious + 6 Piped)
-        //   2) Verified JioSaavn (320/160/96 kbps AAC)
-        //   3) Verified Audius (320 kbps MP3, multi-node)
-        //   4) Verified SoundCloud (Progressive MP3 / HLS)
-        //   5) Verified Dailymotion Full-Length HLS
-        //   6) Verified PeerTube Full-Length HLS/MP4
-        //   7) Verified Internet Archive Audio (MP3 / FLAC / M4A)
-        val winner = withTimeoutOrNull(4_500L) {
+        // AUDIO MODE: Race ALL 10 independent HTTP-verified full-length sources in parallel:
+        //   1a) NewPipeExtractor YouTube (JS signatureCipher + n-param deobfuscation)
+        //   1b) Verified YouTube Direct (11 InnerTube profiles + 9 Invidious + 8 Piped)
+        //   2a) Verified JioSaavn (320/160/96 kbps AAC)
+        //   2b) Verified Mornye HiFi-API / Monochrome Tidal / Qobuz REST (FLAC / 320 kbps)
+        //   3) NewPipeExtractor SoundCloud
+        //   4) NewPipeExtractor Bandcamp
+        //   5) Verified Audius (320 kbps MP3, multi-node)
+        //   6) Verified SoundCloud Public Web (Progressive MP3 / HLS)
+        //   7) Verified Dailymotion Full-Length HLS
+        //   8) Verified PeerTube Full-Length HLS/MP4
+        //   9) Verified Internet Archive Audio (MP3 / FLAC / M4A)
+        val winner = withTimeoutOrNull(6_500L) {
             coroutineScope {
+                val tryNewPipeYt = "NEWPIPE_YT" !in skipClients
                 val trySaavn = "JIOSAAVN" !in skipClients
+                val tryMornyeHifi = "MORNYE_HIFI" !in skipClients && "MORNYE_QOBUZ" !in skipClients
+                val tryNewPipeSc = "NEWPIPE_SC" !in skipClients
+                val tryNewPipeBc = "NEWPIPE_BC" !in skipClients
                 val tryAudius = "AUDIUS" !in skipClients
                 val trySoundCloud = "SOUNDCLOUD" !in skipClients
                 val tryDailymotion = "DAILYMOTION" !in skipClients
                 val tryPeerTube = "PEERTUBE" !in skipClients
                 val tryArchive = "ARCHIVE_ORG" !in skipClients
                 val totalSources = 1 +
+                    (if (tryNewPipeYt) 1 else 0) +
                     (if (trySaavn) 1 else 0) +
+                    (if (tryMornyeHifi) 1 else 0) +
+                    (if (tryNewPipeSc) 1 else 0) +
+                    (if (tryNewPipeBc) 1 else 0) +
                     (if (tryAudius) 1 else 0) +
                     (if (trySoundCloud) 1 else 0) +
                     (if (tryDailymotion) 1 else 0) +
@@ -276,8 +309,22 @@ class MusicRepository(
 
                 val results = Channel<Pair<Int, ResolvedMediaStream?>>(Channel.UNLIMITED)
 
+                if (tryNewPipeYt) {
+                    launch {
+                        val np = withTimeoutOrNull(5_800L) {
+                            newPipeClient.resolveYouTubeStream(
+                                videoId = track.id,
+                                quality = quality,
+                                maxVideoHeight = maxVideoHeight,
+                                preferFullVideo = false
+                            )
+                        }
+                        results.trySend(1 to np)
+                    }
+                }
+
                 launch {
-                    val yt = withTimeoutOrNull(4_000L) {
+                    val yt = withTimeoutOrNull(4_500L) {
                         youtubeClient.resolveMediaStream(
                             videoId = track.id,
                             quality = quality,
@@ -291,7 +338,7 @@ class MusicRepository(
 
                 if (trySaavn) {
                     launch {
-                        val saavn = withTimeoutOrNull(3_600L) {
+                        val saavn = withTimeoutOrNull(4_000L) {
                             jioSaavnClient.resolveStream(
                                 title = track.title,
                                 artist = track.artist,
@@ -304,48 +351,88 @@ class MusicRepository(
                     }
                 }
 
+                if (tryMornyeHifi) {
+                    launch {
+                        val hifi = withTimeoutOrNull(4_200L) {
+                            mornyeProvidersClient.resolveHiFiAudio(
+                                title = track.title,
+                                artist = track.artist,
+                                quality = quality,
+                                expectedDurationMs = track.durationMs
+                            )
+                        }
+                        results.trySend(2 to hifi)
+                    }
+                }
+
+                if (tryNewPipeSc) {
+                    launch {
+                        val npSc = withTimeoutOrNull(4_500L) {
+                            newPipeClient.resolveSoundCloudAudio(
+                                title = track.title,
+                                artist = track.artist,
+                                expectedDurationMs = track.durationMs
+                            )
+                        }
+                        results.trySend(3 to npSc)
+                    }
+                }
+
+                if (tryNewPipeBc) {
+                    launch {
+                        val npBc = withTimeoutOrNull(4_500L) {
+                            newPipeClient.resolveBandcampAudio(
+                                title = track.title,
+                                artist = track.artist,
+                                expectedDurationMs = track.durationMs
+                            )
+                        }
+                        results.trySend(4 to npBc)
+                    }
+                }
+
                 if (tryAudius) {
                     launch {
-                        val audius = withTimeoutOrNull(3_400L) {
+                        val audius = withTimeoutOrNull(3_600L) {
                             alternativeSourcesClient.resolveAudiusAudio(
                                 title = track.title,
                                 artist = track.artist,
                                 expectedDurationMs = track.durationMs
                             )
                         }
-                        results.trySend(3 to audius)
+                        results.trySend(5 to audius)
                     }
                 }
 
                 if (trySoundCloud) {
                     launch {
-                        val sc = withTimeoutOrNull(3_800L) {
+                        val sc = withTimeoutOrNull(4_000L) {
                             alternativeSourcesClient.resolveSoundCloudAudio(
                                 title = track.title,
                                 artist = track.artist,
                                 expectedDurationMs = track.durationMs
                             )
                         }
-                        results.trySend(4 to sc)
+                        results.trySend(6 to sc)
                     }
                 }
 
                 if (tryDailymotion) {
                     launch {
-                        val dm = withTimeoutOrNull(3_800L) {
+                        val dm = withTimeoutOrNull(4_000L) {
                             videoStreamClient.resolveFullLengthVideoStream(
                                 title = track.title,
                                 artist = track.artist,
                                 expectedDurationMs = track.durationMs
                             )
                         }
-                        results.trySend(5 to dm)
+                        results.trySend(7 to dm)
                     }
                 }
 
                 if (tryPeerTube) {
                     launch {
-                        val pt = withTimeoutOrNull(3_800L) {
+                        val pt = withTimeoutOrNull(4_000L) {
                             alternativeSourcesClient.resolvePeerTubeStream(
                                 title = track.title,
                                 artist = track.artist,
@@ -353,20 +440,20 @@ class MusicRepository(
                                 preferFullVideo = false
                             )
                         }
-                        results.trySend(6 to pt)
+                        results.trySend(8 to pt)
                     }
                 }
 
                 if (tryArchive) {
                     launch {
-                        val arch = withTimeoutOrNull(3_600L) {
+                        val arch = withTimeoutOrNull(3_800L) {
                             alternativeSourcesClient.resolveArchiveOrgAudio(
                                 title = track.title,
                                 artist = track.artist,
                                 expectedDurationMs = track.durationMs
                             )
                         }
-                        results.trySend(7 to arch)
+                        results.trySend(9 to arch)
                     }
                 }
 
@@ -378,14 +465,14 @@ class MusicRepository(
                     val waitMs = if (bestFallback != null) {
                         (fallbackDeadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
                     } else {
-                        4_100L
+                        6_000L
                     }
                     val entry = withTimeoutOrNull(waitMs) { results.receive() }
                     if (entry == null) break
                     received++
                     val (priority, stream) = entry
                     if (stream != null) {
-                        // Priority 1 (Verified YouTube Direct) or Priority 2 (Verified JioSaavn 320kbps):
+                        // Priority 1 (NewPipe / Verified YouTube Direct) or Priority 2 (JioSaavn 320kbps / Mornye HiFi FLAC):
                         // Start playing IMMEDIATELY with zero waiting!
                         if (priority <= 2) {
                             coroutineContext.cancelChildren()
@@ -393,7 +480,7 @@ class MusicRepository(
                         }
                         if (bestFallback == null || priority < bestFallback.first) {
                             bestFallback = priority to stream
-                            fallbackDeadlineMs = System.currentTimeMillis() + 500L
+                            fallbackDeadlineMs = System.currentTimeMillis() + 650L
                         }
                     }
                 }

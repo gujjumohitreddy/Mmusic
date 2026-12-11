@@ -11,7 +11,8 @@ coil = "2.7.0"
 room = "2.6.1"
 media3 = "1.4.0"
 ktor = "2.3.12"
-desugaring = "2.0.4"
+desugaring = "2.1.4"
+newpipe-extractor = "v0.26.0"
 core-splashscreen = "1.0.1"
 core-ktx = "1.13.1"
 material3 = "1.3.0-rc01"
@@ -69,7 +70,8 @@ ktor-serialization-json = { group = "io.ktor", name = "ktor-serialization-kotlin
 
 core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "core-splashscreen" }
 core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "core-ktx" }
-desugaring = { group = "com.android.tools", name = "desugar_jdk_libs", version.ref = "desugaring" }
+desugaring = { group = "com.android.tools", name = "desugar_jdk_libs_nio", version.ref = "desugaring" }
+newpipe-extractor = { group = "com.github.TeamNewPipe", name = "NewPipeExtractor", version.ref = "newpipe-extractor" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 robolectric = { group = "org.robolectric", name = "robolectric", version.ref = "robolectric" }

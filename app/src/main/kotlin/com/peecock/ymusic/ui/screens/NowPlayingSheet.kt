@@ -22,11 +22,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,6 +41,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -85,6 +89,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -162,62 +167,67 @@ fun NowPlayingOverlay(
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
 
-    var activeTab by remember {
+    var activeTabName by rememberSaveable {
         mutableStateOf(
-            if (playbackState.playbackMode == PlaybackMode.VIDEO) PlayerStageTab.VIDEO else PlayerStageTab.AUDIO
+            if (playbackState.playbackMode == PlaybackMode.VIDEO) PlayerStageTab.VIDEO.name else PlayerStageTab.AUDIO.name
         )
     }
-    var isFullscreenVideo by remember { mutableStateOf(false) }
+    val activeTab = remember(activeTabName) {
+        PlayerStageTab.entries.firstOrNull { it.name == activeTabName } ?: PlayerStageTab.AUDIO
+    }
+    fun setActiveTab(tab: PlayerStageTab) {
+        activeTabName = tab.name
+    }
+
+    var isFullscreenRequested by rememberSaveable { mutableStateOf(false) }
+    var dismissedLandscapeFullscreen by rememberSaveable { mutableStateOf(false) }
     var showFullscreenControls by remember { mutableStateOf(true) }
+    var seekFeedbackLabel by remember { mutableStateOf<String?>(null) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var isDraggingSlider by remember { mutableStateOf(false) }
     var sliderDragPos by remember { mutableFloatStateOf(0f) }
 
-    BackHandler {
-        if (isFullscreenVideo) {
-            isFullscreenVideo = false
-        } else {
-            onCollapse()
+    fun exitFullscreenVideo() {
+        isFullscreenRequested = false
+        dismissedLandscapeFullscreen = true
+        activity?.let { act ->
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            val insetsController = WindowCompat.getInsetsController(act.window, act.window.decorView)
+            insetsController.show(WindowInsetsCompat.Type.systemBars())
         }
     }
 
-    // Manage landscape immersive orientation when fullscreen video is active
-    DisposableEffect(isFullscreenVideo, activity) {
-        if (isFullscreenVideo && activity != null) {
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            val insetsController = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
-            insetsController.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            insetsController.hide(WindowInsetsCompat.Type.systemBars())
-        }
-        onDispose {
-            if (isFullscreenVideo && activity != null) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                val insetsController = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
-                insetsController.show(WindowInsetsCompat.Type.systemBars())
-            }
-        }
+    fun enterFullscreenVideo() {
+        dismissedLandscapeFullscreen = false
+        showFullscreenControls = true
+        isFullscreenRequested = true
     }
 
-    // Auto-hide fullscreen overlay controls after 3.5 seconds while playing
-    LaunchedEffect(isFullscreenVideo, showFullscreenControls, playbackState.isPlaying) {
-        if (isFullscreenVideo && showFullscreenControls && playbackState.isPlaying) {
-            delay(3_500L)
-            showFullscreenControls = false
+    fun triggerSeekBy(deltaMs: Long) {
+        onSeekBy(deltaMs)
+        seekFeedbackLabel = if (deltaMs >= 0L) "+${deltaMs / 1000L}s" else "${deltaMs / 1000L}s"
+    }
+
+    LaunchedEffect(seekFeedbackLabel) {
+        if (seekFeedbackLabel != null) {
+            delay(850L)
+            seekFeedbackLabel = null
         }
     }
 
     // Keep Audio/Video stage synced when playbackMode changes externally (e.g., tapping a music video)
     LaunchedEffect(playbackState.playbackMode) {
         if (activeTab != PlayerStageTab.LYRICS) {
-            activeTab = if (playbackState.playbackMode == PlaybackMode.VIDEO) {
-                PlayerStageTab.VIDEO
-            } else {
-                PlayerStageTab.AUDIO
-            }
+            setActiveTab(
+                if (playbackState.playbackMode == PlaybackMode.VIDEO) {
+                    PlayerStageTab.VIDEO
+                } else {
+                    PlayerStageTab.AUDIO
+                }
+            )
         }
         if (playbackState.playbackMode != PlaybackMode.VIDEO) {
-            isFullscreenVideo = false
+            isFullscreenRequested = false
         }
     }
 
@@ -244,244 +254,359 @@ fun NowPlayingOverlay(
         (playbackProgress.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
     }
 
-    if (isFullscreenVideo) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-                .testTag("now_playing_fullscreen_video")
-        ) {
-            VideoPlayerSurface(
-                exoPlayer = exoPlayer,
-                okHttpClient = okHttpClient,
-                webPlayerController = webPlayerController,
-                usingWebEngine = playbackState.usingWebEngine,
-                isPlaying = playbackState.isPlaying,
-                isBuffering = playbackState.isBuffering || playbackState.isResolvingStream,
-                resolutionLabel = playbackState.videoResolutionLabel,
-                thumbnailUrl = track.thumbnailUrl,
-                onTogglePlayPause = { showFullscreenControls = !showFullscreenControls },
-                ambientVideoUrl = playbackState.ambientVideoUrl,
-                hasFullVideoStream = playbackState.hasFullVideoStream,
-                ambientVideoIsFullLength = playbackState.ambientVideoIsFullLength,
-                isResolvingVideo = playbackState.isResolvingVideo,
-                positionMs = playbackProgress.positionMs,
-                isFullscreen = true,
-                onToggleFullscreen = { isFullscreenVideo = false },
-                onSeekBy = onSeekBy,
-                onVideoCandidateFailed = onVideoCandidateFailed,
-                modifier = Modifier.fillMaxSize()
-            )
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isLandscape = maxWidth > maxHeight
+        val isFullscreenVideo = isFullscreenRequested ||
+            (isLandscape && activeTab == PlayerStageTab.VIDEO && !dismissedLandscapeFullscreen)
 
-            AnimatedVisibility(
-                visible = showFullscreenControls,
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(180)),
-                modifier = Modifier.fillMaxSize()
+        LaunchedEffect(isLandscape) {
+            if (!isLandscape) {
+                dismissedLandscapeFullscreen = false
+            }
+        }
+
+        BackHandler {
+            if (isFullscreenVideo) {
+                exitFullscreenVideo()
+            } else {
+                onCollapse()
+            }
+        }
+
+        // Manage landscape orientation & immersive system bars cleanly
+        DisposableEffect(isFullscreenRequested, isFullscreenVideo, activity) {
+            if (activity != null) {
+                val insetsController = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                if (isFullscreenRequested) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+                if (isFullscreenVideo) {
+                    insetsController.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    insetsController.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    insetsController.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+            onDispose {
+                if (activity != null) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    val insetsController = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                    insetsController.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
+        // Auto-hide fullscreen overlay controls after 3.2 seconds while playing
+        LaunchedEffect(isFullscreenVideo, showFullscreenControls, playbackState.isPlaying, isDraggingSlider) {
+            if (isFullscreenVideo && showFullscreenControls && playbackState.isPlaying && !isDraggingSlider) {
+                delay(3_200L)
+                showFullscreenControls = false
+            }
+        }
+
+        if (isFullscreenVideo) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .testTag("now_playing_fullscreen_video")
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .padding(horizontal = 24.dp, vertical = 16.dp)
-                ) {
-                    // Top bar: Title + Exit Fullscreen
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopCenter),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = track.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = track.artist,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.78f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(
-                            onClick = { isFullscreenVideo = false },
-                            modifier = Modifier.testTag("fullscreen_exit_top")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.FullscreenExit,
-                                contentDescription = stringResource(R.string.cd_exit_fullscreen),
-                                tint = Color.White,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        }
-                    }
+                VideoPlayerSurface(
+                    exoPlayer = exoPlayer,
+                    okHttpClient = okHttpClient,
+                    webPlayerController = webPlayerController,
+                    usingWebEngine = playbackState.usingWebEngine,
+                    isPlaying = playbackState.isPlaying,
+                    isBuffering = playbackState.isBuffering || playbackState.isResolvingStream,
+                    resolutionLabel = playbackState.videoResolutionLabel,
+                    thumbnailUrl = track.thumbnailUrl,
+                    onTogglePlayPause = { showFullscreenControls = !showFullscreenControls },
+                    ambientVideoUrl = playbackState.ambientVideoUrl,
+                    hasFullVideoStream = playbackState.hasFullVideoStream,
+                    ambientVideoIsFullLength = playbackState.ambientVideoIsFullLength,
+                    isResolvingVideo = playbackState.isResolvingVideo,
+                    positionMs = playbackProgress.positionMs,
+                    isFullscreen = true,
+                    onToggleFullscreen = ::exitFullscreenVideo,
+                    onSeekBy = ::triggerSeekBy,
+                    onVideoCandidateFailed = onVideoCandidateFailed,
+                    modifier = Modifier.fillMaxSize()
+                )
 
-                    // Center Transport: Prev | -10s | Play/Pause | +10s | Next
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(18.dp)
+                // Double-tap seek visual badge (-10s / +10s)
+                AnimatedVisibility(
+                    visible = seekFeedbackLabel != null,
+                    enter = fadeIn(tween(120)),
+                    exit = fadeOut(tween(220)),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = Color.Black.copy(alpha = 0.72f)
                     ) {
-                        IconButton(onClick = onSkipPrevious) {
-                            Icon(
-                                imageVector = Icons.Rounded.SkipPrevious,
-                                contentDescription = stringResource(R.string.cd_previous),
-                                tint = Color.White,
-                                modifier = Modifier.size(34.dp)
+                        Text(
+                            text = seekFeedbackLabel.orEmpty(),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = showFullscreenControls,
+                    enter = fadeIn(tween(180)),
+                    exit = fadeOut(tween(180)),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Black.copy(alpha = 0.68f),
+                                        Color.Black.copy(alpha = 0.25f),
+                                        Color.Black.copy(alpha = 0.78f)
+                                    )
+                                )
                             )
-                        }
-                        IconButton(
-                            onClick = { onSeekBy(-10_000L) },
-                            modifier = Modifier.testTag("fullscreen_rewind_10")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Replay10,
-                                contentDescription = stringResource(R.string.cd_rewind_10),
-                                tint = Color.White,
-                                modifier = Modifier.size(34.dp)
-                            )
-                        }
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primary,
+                            .displayCutoutPadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 24.dp, vertical = 14.dp)
+                    ) {
+                        // Top bar: Title + Quality badge + Exit Fullscreen
+                        Row(
                             modifier = Modifier
-                                .size(64.dp)
-                                .clip(CircleShape)
-                                .clickable(onClick = onPlayPause)
+                                .fillMaxWidth()
+                                .align(Alignment.TopCenter),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = stringResource(
-                                        if (playbackState.isPlaying) R.string.cd_pause else R.string.cd_play
-                                    ),
-                                    tint = Color.White,
-                                    modifier = Modifier.size(36.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = track.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = track.artist,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
-                        IconButton(
-                            onClick = { onSeekBy(10_000L) },
-                            modifier = Modifier.testTag("fullscreen_forward_10")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Forward10,
-                                contentDescription = stringResource(R.string.cd_forward_10),
-                                tint = Color.White,
-                                modifier = Modifier.size(34.dp)
-                            )
-                        }
-                        IconButton(onClick = onSkipNext) {
-                            Icon(
-                                imageVector = Icons.Rounded.SkipNext,
-                                contentDescription = stringResource(R.string.cd_next),
-                                tint = Color.White,
-                                modifier = Modifier.size(34.dp)
-                            )
-                        }
-                    }
-
-                    // Bottom Seekbar + Timestamps + Exit Fullscreen
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.BottomCenter)
-                    ) {
-                        Slider(
-                            value = sliderValue,
-                            onValueChange = {
-                                isDraggingSlider = true
-                                sliderDragPos = it
-                            },
-                            onValueChangeFinished = {
-                                isDraggingSlider = false
-                                onSeekTo((sliderDragPos * duration).toLong())
-                            },
-                            colors = SliderDefaults.colors(
-                                thumbColor = MaterialTheme.colorScheme.primary,
-                                activeTrackColor = MaterialTheme.colorScheme.primary,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.35f)
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            val displayedPos = if (isDraggingSlider) {
-                                (sliderDragPos * duration).toLong()
-                            } else {
-                                playbackProgress.positionMs
+                            playbackState.videoResolutionLabel?.let { res ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color.White.copy(alpha = 0.16f),
+                                    modifier = Modifier.padding(end = 8.dp)
+                                ) {
+                                    Text(
+                                        text = res,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
-                            Text(
-                                text = "${formatTimeMs(displayedPos)} / ${
-                                    if (effectiveDurationMs > 0L) formatTimeMs(effectiveDurationMs)
-                                    else track.durationText ?: "--:--"
-                                }",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White
-                            )
                             IconButton(
-                                onClick = { isFullscreenVideo = false },
-                                modifier = Modifier.testTag("fullscreen_exit_bottom")
+                                onClick = ::exitFullscreenVideo,
+                                modifier = Modifier.testTag("fullscreen_exit_top")
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.FullscreenExit,
                                     contentDescription = stringResource(R.string.cd_exit_fullscreen),
                                     tint = Color.White,
-                                    modifier = Modifier.size(24.dp)
+                                    modifier = Modifier.size(28.dp)
                                 )
+                            }
+                        }
+
+                        // Center Transport: Prev | -10s | Play/Pause | +10s | Next
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(20.dp)
+                        ) {
+                            IconButton(onClick = onSkipPrevious) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SkipPrevious,
+                                    contentDescription = stringResource(R.string.cd_previous),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { triggerSeekBy(-10_000L) },
+                                modifier = Modifier.testTag("fullscreen_rewind_10")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Replay10,
+                                    contentDescription = stringResource(R.string.cd_rewind_10),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onPlayPause)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    if (playbackState.isBuffering || playbackState.isResolvingStream) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 3.dp,
+                                            modifier = Modifier.size(28.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = if (playbackState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                            contentDescription = stringResource(
+                                                if (playbackState.isPlaying) R.string.cd_pause else R.string.cd_play
+                                            ),
+                                            tint = Color.White,
+                                            modifier = Modifier.size(36.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            IconButton(
+                                onClick = { triggerSeekBy(10_000L) },
+                                modifier = Modifier.testTag("fullscreen_forward_10")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Forward10,
+                                    contentDescription = stringResource(R.string.cd_forward_10),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                            IconButton(onClick = onSkipNext) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SkipNext,
+                                    contentDescription = stringResource(R.string.cd_next),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                        }
+
+                        // Bottom Seekbar + Timestamps + Exit Fullscreen
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.BottomCenter)
+                        ) {
+                            Slider(
+                                value = sliderValue,
+                                onValueChange = {
+                                    isDraggingSlider = true
+                                    sliderDragPos = it
+                                },
+                                onValueChangeFinished = {
+                                    isDraggingSlider = false
+                                    onSeekTo((sliderDragPos * duration).toLong())
+                                },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = MaterialTheme.colorScheme.primary,
+                                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                val displayedPos = if (isDraggingSlider) {
+                                    (sliderDragPos * duration).toLong()
+                                } else {
+                                    playbackProgress.positionMs
+                                }
+                                Text(
+                                    text = "${formatTimeMs(displayedPos)} / ${
+                                        if (effectiveDurationMs > 0L) formatTimeMs(effectiveDurationMs)
+                                        else track.durationText ?: "--:--"
+                                    }",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White
+                                )
+                                IconButton(
+                                    onClick = ::exitFullscreenVideo,
+                                    modifier = Modifier.testTag("fullscreen_exit_bottom")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FullscreenExit,
+                                        contentDescription = stringResource(R.string.cd_exit_fullscreen),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
+            return@BoxWithConstraints
         }
-        return
-    }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        ambientColor.copy(alpha = 0.88f),
-                        MaterialTheme.colorScheme.background,
-                        MaterialTheme.colorScheme.background
-                    )
-                )
-            )
-            .pointerInput(Unit) {
-                var dragAccumulated = 0f
-                detectVerticalDragGestures(
-                    onDragStart = { dragAccumulated = 0f },
-                    onVerticalDrag = { _, dragAmount ->
-                        if (dragAmount > 0f) dragAccumulated += dragAmount
-                    },
-                    onDragEnd = {
-                        if (dragAccumulated > 140f) onCollapse()
-                    }
-                )
-            }
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .testTag("now_playing_screen")
-    ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 580.dp)
-                .align(Alignment.Center)
-                .padding(horizontal = 22.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            ambientColor.copy(alpha = 0.88f),
+                            MaterialTheme.colorScheme.background,
+                            MaterialTheme.colorScheme.background
+                        )
+                    )
+                )
+                .pointerInput(Unit) {
+                    var dragAccumulated = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { dragAccumulated = 0f },
+                        onVerticalDrag = { _, dragAmount ->
+                            if (dragAmount > 0f) dragAccumulated += dragAmount
+                        },
+                        onDragEnd = {
+                            if (dragAccumulated > 140f) onCollapse()
+                        }
+                    )
+                }
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .displayCutoutPadding()
+                .testTag("now_playing_screen")
         ) {
+            val nonFullscreenModifier = if (isLandscape) {
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .widthIn(max = 680.dp)
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp, vertical = 8.dp)
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 580.dp)
+                    .align(Alignment.Center)
+                    .padding(horizontal = 22.dp, vertical = 8.dp)
+            }
+
+            Column(
+                modifier = nonFullscreenModifier,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
             // Subtle Mornye drag handle
             Box(
                 modifier = Modifier
@@ -522,7 +647,7 @@ fun NowPlayingOverlay(
                             label = stringResource(R.string.mode_audio),
                             selected = activeTab == PlayerStageTab.AUDIO,
                             onClick = {
-                                activeTab = PlayerStageTab.AUDIO
+                                setActiveTab(PlayerStageTab.AUDIO)
                                 onSetPlaybackMode(PlaybackMode.AUDIO)
                             },
                             testTag = "now_playing_tab_audio"
@@ -531,7 +656,8 @@ fun NowPlayingOverlay(
                             label = stringResource(R.string.mode_video),
                             selected = activeTab == PlayerStageTab.VIDEO,
                             onClick = {
-                                activeTab = PlayerStageTab.VIDEO
+                                dismissedLandscapeFullscreen = false
+                                setActiveTab(PlayerStageTab.VIDEO)
                                 onSetPlaybackMode(PlaybackMode.VIDEO)
                             },
                             testTag = "now_playing_tab_video"
@@ -539,7 +665,7 @@ fun NowPlayingOverlay(
                         StagePillTab(
                             label = stringResource(R.string.lyrics),
                             selected = activeTab == PlayerStageTab.LYRICS,
-                            onClick = { activeTab = PlayerStageTab.LYRICS },
+                            onClick = { setActiveTab(PlayerStageTab.LYRICS) },
                             testTag = "now_playing_tab_lyrics"
                         )
                     }
@@ -561,15 +687,22 @@ fun NowPlayingOverlay(
             Spacer(modifier = Modifier.height(14.dp))
 
             // Main Stage: Smooth AnimatedContent between Audio Hero, Video Surface, and Synced Lyrics
+            val stageModifier = if (isLandscape) {
+                Modifier
+                    .fillMaxWidth()
+                    .height(if (activeTab == PlayerStageTab.VIDEO) 250.dp else 220.dp)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            }
             AnimatedContent(
                 targetState = activeTab,
                 transitionSpec = {
                     fadeIn(tween(240)) togetherWith fadeOut(tween(180))
                 },
                 label = "player_stage",
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
+                modifier = stageModifier
             ) { tab ->
                 when (tab) {
                     PlayerStageTab.AUDIO -> {
@@ -583,8 +716,15 @@ fun NowPlayingOverlay(
                                 contentDescription = stringResource(R.string.cd_album_art),
                                 cornerRadius = 28.dp,
                                 modifier = Modifier
-                                    .fillMaxWidth(0.86f)
-                                    .aspectRatio(1f)
+                                    .then(
+                                        if (isLandscape) {
+                                            Modifier.size(152.dp)
+                                        } else {
+                                            Modifier
+                                                .fillMaxWidth(0.86f)
+                                                .aspectRatio(1f)
+                                        }
+                                    )
                                     .graphicsLayer {
                                         scaleX = artworkScale
                                         scaleY = artworkScale
@@ -659,12 +799,10 @@ fun NowPlayingOverlay(
                                 isResolvingVideo = playbackState.isResolvingVideo,
                                 positionMs = playbackProgress.positionMs,
                                 isFullscreen = false,
-                                onToggleFullscreen = {
-                                    showFullscreenControls = true
-                                    isFullscreenVideo = true
-                                },
-                                onSeekBy = onSeekBy,
-                                onVideoCandidateFailed = onVideoCandidateFailed
+                                onToggleFullscreen = ::enterFullscreenVideo,
+                                onSeekBy = ::triggerSeekBy,
+                                onVideoCandidateFailed = onVideoCandidateFailed,
+                                modifier = if (isLandscape) Modifier.widthIn(max = 360.dp) else Modifier
                             )
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
@@ -1112,6 +1250,7 @@ fun NowPlayingOverlay(
 
             Spacer(modifier = Modifier.height(6.dp))
         }
+    }
     }
 
     if (showQueueSheet) {

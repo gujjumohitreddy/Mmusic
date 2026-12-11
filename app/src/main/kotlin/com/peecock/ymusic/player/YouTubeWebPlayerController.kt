@@ -3,6 +3,9 @@ package com.peecock.ymusic.player
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +20,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import com.peecock.ymusic.data.remote.NewPipeStreamClient
 import java.lang.ref.WeakReference
 
 /**
@@ -42,6 +46,9 @@ class YouTubeWebPlayerController(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager: AudioManager? =
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var listener: Listener? = null
 
     private var webView: WebView? = null
@@ -62,6 +69,39 @@ class YouTubeWebPlayerController(
     private var pendingVolumePercent: Int = 100
     private var lastReportedPlaying = false
     private var hasStartedPlayingCurrentLoad = false
+
+    private fun requestWebAudioFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .build()
+                    .also { audioFocusRequest = it }
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        }
+    }
+
+    private fun abandonWebAudioFocus() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(null)
+            }
+        }
+    }
 
     private val playbackWatchdog = Runnable {
         if (isStopped) return@Runnable
@@ -102,19 +142,26 @@ class YouTubeWebPlayerController(
         activityContextRef = WeakReference(container.context)
         visibleHostRef = WeakReference(container)
         mainHandler.post {
+            if (visibleHostRef?.get() !== container) return@post
             val wv = webView ?: if (currentVideoId != null) ensureWebView() else null
             if (wv != null && wv.parent !== container) {
                 reparentWebView(wv, container)
+                wv.requestLayout()
             }
         }
     }
 
     fun detachVisibleVideoContainer(container: FrameLayout) {
-        if (visibleHostRef?.get() === container) {
-            visibleHostRef = null
-        }
+        // If another container (e.g., fullscreen video surface) has already taken ownership,
+        // NEVER rip the WebView away from it.
+        if (visibleHostRef?.get() !== container) return
+        visibleHostRef = null
         val wv = webView ?: return
         mainHandler.post {
+            val activeVisible = visibleHostRef?.get()
+            if (activeVisible != null && activeVisible !== container && activeVisible.isAttachedToWindow) {
+                return@post
+            }
             val hiddenHost = hiddenHostRef?.get()
             if (hiddenHost != null) {
                 reparentWebView(wv, hiddenHost)
@@ -140,6 +187,7 @@ class YouTubeWebPlayerController(
     fun loadDirectMobileWatch(videoId: String, startPositionMs: Long = 0L) {
         mainHandler.post {
             cancelWatchdog()
+            requestWebAudioFocus()
             val wv = ensureWebView() ?: return@post
             wv.onResume()
             isStopped = false
@@ -167,6 +215,7 @@ class YouTubeWebPlayerController(
     fun play() {
         mainHandler.post {
             isUserPaused = false
+            requestWebAudioFocus()
             val wv = webView ?: return@post
             wv.onResume()
             if (isDirectWatchMode) {
@@ -201,6 +250,7 @@ class YouTubeWebPlayerController(
     fun stopAndMute() {
         mainHandler.post {
             cancelWatchdog()
+            abandonWebAudioFocus()
             isStopped = true
             isUserPaused = true
             currentVideoId = null
@@ -296,33 +346,6 @@ class YouTubeWebPlayerController(
         }
     }
 
-    private fun isSoftwareEmulator(): Boolean {
-        val fp = Build.FINGERPRINT.lowercase()
-        val hw = Build.HARDWARE.lowercase()
-        val model = Build.MODEL.lowercase()
-        val product = Build.PRODUCT.lowercase()
-        val brand = Build.BRAND.lowercase()
-        val device = Build.DEVICE.lowercase()
-        val board = Build.BOARD.lowercase()
-        return fp.contains("generic") ||
-            fp.contains("emulator") ||
-            fp.contains("vsoc") ||
-            hw.contains("ranchu") ||
-            hw.contains("goldfish") ||
-            hw.contains("cutf") ||
-            hw.contains("qemu") ||
-            model.contains("emulator") ||
-            model.contains("sdk_gphone") ||
-            model.contains("cuttlefish") ||
-            product.contains("sdk_gphone") ||
-            product.contains("emulator") ||
-            product.contains("vsoc") ||
-            device.contains("vsoc") ||
-            device.contains("generic") ||
-            board.contains("goldfish") ||
-            board.contains("cutf") ||
-            (brand.contains("generic") && device.contains("generic"))
-    }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(): WebView? {
@@ -355,6 +378,15 @@ class YouTubeWebPlayerController(
                 CookieManager.getInstance().apply {
                     setAcceptCookie(true)
                     setAcceptThirdPartyCookies(webViewInstance, true)
+                    // Pre-seed YouTube consent cookies so mobile web never stalls on an invisible GDPR gate
+                    NewPipeStreamClient.YOUTUBE_CONSENT_COOKIE.split(";").forEach { cookie ->
+                        val trimmed = cookie.trim()
+                        if (trimmed.isNotEmpty()) {
+                            setCookie("https://m.youtube.com", "$trimmed; Domain=.youtube.com; Path=/")
+                            setCookie("https://www.youtube.com", "$trimmed; Domain=.youtube.com; Path=/")
+                        }
+                    }
+                    flush()
                 }
                 addJavascriptInterface(AndroidJsBridge(), BRIDGE_NAME)
                 webChromeClient = WebChromeClient()
@@ -807,5 +839,33 @@ class YouTubeWebPlayerController(
         private const val WATCHDOG_TIMEOUT_ERROR = -2
         private const val MOBILE_CHROME_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36"
+
+        fun isSoftwareEmulator(): Boolean {
+            val fp = Build.FINGERPRINT.lowercase()
+            val hw = Build.HARDWARE.lowercase()
+            val model = Build.MODEL.lowercase()
+            val product = Build.PRODUCT.lowercase()
+            val brand = Build.BRAND.lowercase()
+            val device = Build.DEVICE.lowercase()
+            val board = Build.BOARD.lowercase()
+            return fp.contains("generic") ||
+                fp.contains("emulator") ||
+                fp.contains("vsoc") ||
+                hw.contains("ranchu") ||
+                hw.contains("goldfish") ||
+                hw.contains("cutf") ||
+                hw.contains("qemu") ||
+                model.contains("emulator") ||
+                model.contains("sdk_gphone") ||
+                model.contains("cuttlefish") ||
+                product.contains("sdk_gphone") ||
+                product.contains("emulator") ||
+                product.contains("vsoc") ||
+                device.contains("vsoc") ||
+                device.contains("generic") ||
+                board.contains("goldfish") ||
+                board.contains("cutf") ||
+                (brand.contains("generic") && device.contains("generic"))
+        }
     }
 }

@@ -27,19 +27,26 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -63,6 +70,8 @@ fun SettingsScreen(
     selectedCountries: List<ContentCountry>,
     playbackState: PlaybackUiState,
     equalizerState: EqualizerUiState,
+    customHifiEndpoint: String = "",
+    customQobuzEndpoint: String = "",
     bottomContentPadding: Dp,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onOpenCountryPicker: () -> Unit,
@@ -72,11 +81,14 @@ fun SettingsScreen(
     onSelectQuality: (AudioQuality) -> Unit,
     onSelectSpeed: (Float) -> Unit,
     onSetSleepTimer: (Int?) -> Unit,
+    onSaveCustomProviderEndpoints: (String, String) -> Unit = { _, _ -> },
     onClearHistory: () -> Unit,
     onClearSearchHistory: () -> Unit
 ) {
     val speedOptions = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
     val timerOptions = listOf(null to "Off", 15 to "15 min", 30 to "30 min", 45 to "45 min", 60 to "60 min")
+    var hifiDraft by remember(customHifiEndpoint) { mutableStateOf(customHifiEndpoint) }
+    var qobuzDraft by remember(customQobuzEndpoint) { mutableStateOf(customQobuzEndpoint) }
 
     LazyColumn(
         modifier = Modifier
@@ -405,6 +417,57 @@ fun SettingsScreen(
                             )
                         )
                     }
+                }
+            }
+        }
+
+        // Integrated Open-Source Audio & Video Engines + Mornye Custom Endpoints
+        item(key = "media_engines") {
+            SettingsCard(title = "Media Sources & Mornye Endpoints") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Hub,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Built-in engines: NewPipeExtractor (YouTube, SoundCloud, Bandcamp), Mornye HiFi / Monochrome, InnerTube, Invidious, Piped, JioSaavn, Dailymotion, PeerTube, Vimeo, Audius & Archive.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = hifiDraft,
+                    onValueChange = { hifiDraft = it },
+                    label = { Text("Custom HiFi-API / Monochrome URL (optional)") },
+                    placeholder = { Text("https://api.monochrome.tf") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_custom_hifi_input")
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = qobuzDraft,
+                    onValueChange = { qobuzDraft = it },
+                    label = { Text("Custom Qobuz REST API URL (optional)") },
+                    placeholder = { Text("https://your-qobuz-api.example") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_custom_qobuz_input")
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = { onSaveCustomProviderEndpoints(hifiDraft, qobuzDraft) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("settings_save_endpoints_button")
+                ) {
+                    Text("Save Provider Endpoints")
                 }
             }
         }

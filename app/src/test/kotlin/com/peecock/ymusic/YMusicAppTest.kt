@@ -13,6 +13,8 @@ import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.data.model.VideoDownloadQuality
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
+import com.peecock.ymusic.data.remote.MornyeProvidersClient
+import com.peecock.ymusic.data.remote.NewPipeStreamClient
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import kotlinx.serialization.json.Json
@@ -280,5 +282,116 @@ class YMusicAppTest {
         assertTrue(artistSearch.any { it.id == "rel11111111" })
         assertTrue(artistSearch.any { it.id == "off66666666" })
         assertTrue(artistSearch.none { it.id == "irr55555555" })
+    }
+
+    @Test
+    fun soundtrackSearchBoostsAlbumMatchesAndFiltersTrailersOrScenes() {
+        val mixedMovieResults = listOf(
+            Track(
+                id = "trl11111111",
+                title = "Silver Horizon Official Trailer | 4K",
+                artist = "Cinema Studio",
+                durationMs = 155_000L,
+                isVideo = true
+            ),
+            Track(
+                id = "scn22222222",
+                title = "Silver Horizon Climax Fight Scene",
+                artist = "Action Clips",
+                durationMs = 210_000L,
+                isVideo = true
+            ),
+            Track(
+                id = "rev33333333",
+                title = "Silver Horizon Movie Review & Public Talk",
+                artist = "Film Critic",
+                durationMs = 420_000L,
+                isVideo = true
+            ),
+            Track(
+                id = "sng44444444",
+                title = "Midnight Echoes Full Video Song",
+                artist = "Composer Collective",
+                album = "Silver Horizon (Original Motion Picture Soundtrack)",
+                durationMs = 245_000L,
+                isVideo = true
+            ),
+            Track(
+                id = "sng55555555",
+                title = "Starlight Melody",
+                artist = "Lead Vocalist",
+                album = "Silver Horizon",
+                durationMs = 232_000L,
+                isVideo = false
+            ),
+            Track(
+                id = "irr66666666",
+                title = "Unrelated Dance Beat",
+                artist = "Other Artist",
+                album = "Other Album",
+                durationMs = 205_000L,
+                isVideo = true
+            )
+        )
+
+        val ranked = YouTubeMusicClient.rankAndFilterSearchResults(
+            query = "Silver Horizon",
+            tracks = mixedMovieResults,
+            filter = SearchFilter.VIDEOS
+        )
+
+        assertTrue(ranked.any { it.id == "sng44444444" })
+        assertTrue(ranked.any { it.id == "sng55555555" })
+        assertTrue(ranked.none { it.id == "trl11111111" })
+        assertTrue(ranked.none { it.id == "scn22222222" })
+        assertTrue(ranked.none { it.id == "rev33333333" })
+        assertTrue(ranked.none { it.id == "irr66666666" })
+    }
+
+    @Test
+    fun newPipeHlsExtractorAndMornyeHifiManifestParsersWorkCorrectly() {
+        val hlsPlaylist = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+            variant_720p/index.m3u8
+        """.trimIndent()
+        val resolvedEntry = NewPipeStreamClient.extractFirstHlsEntryUrl(
+            playlistUrl = "https://cdn.example.com/live/master.m3u8",
+            playlistBody = hlsPlaylist
+        )
+        assertEquals("https://cdn.example.com/live/variant_720p/index.m3u8", resolvedEntry)
+
+        val searchJson = """
+            {
+              "data": {
+                "items": [
+                  {
+                    "id": "987654",
+                    "title": "Starlight Melody",
+                    "artist": { "name": "Lead Vocalist" },
+                    "duration": 232
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsedTracks = MornyeProvidersClient.parseHifiSearchTracks(Json.parseToJsonElement(searchJson))
+        assertEquals(1, parsedTracks.size)
+        assertEquals("987654", parsedTracks.first().id)
+        assertEquals("Lead Vocalist", parsedTracks.first().artist)
+
+        val directTrackJson = """{ "OriginalTrackUrl": "https://audio.example.com/stream.flac" }"""
+        assertEquals(
+            "https://audio.example.com/stream.flac",
+            MornyeProvidersClient.parseHifiTrackStreamUrl(Json.parseToJsonElement(directTrackJson))
+        )
+
+        val manifestPayload = """{"mimeType":"audio/flac","urls":["https://cdn.example.com/lossless.flac"]}"""
+        val manifestB64 = Base64.getEncoder().encodeToString(manifestPayload.toByteArray(Charsets.UTF_8))
+        val manifestJson = """{ "data": { "manifest": "$manifestB64" } }"""
+        assertEquals(
+            "https://cdn.example.com/lossless.flac",
+            MornyeProvidersClient.parseHifiTrackStreamUrl(Json.parseToJsonElement(manifestJson))
+        )
     }
 }

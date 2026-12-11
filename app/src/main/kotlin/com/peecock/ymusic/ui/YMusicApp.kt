@@ -126,6 +126,8 @@ fun YMusicApp(
 
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val selectedCountries by viewModel.selectedCountries.collectAsStateWithLifecycle()
+    val customHifiEndpoint by viewModel.customHifiEndpoint.collectAsStateWithLifecycle()
+    val customQobuzEndpoint by viewModel.customQobuzEndpoint.collectAsStateWithLifecycle()
     val homeState by viewModel.homeState.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
@@ -406,6 +408,8 @@ fun YMusicApp(
                                 selectedCountries = selectedCountries,
                                 playbackState = playbackState,
                                 equalizerState = equalizerState,
+                                customHifiEndpoint = customHifiEndpoint,
+                                customQobuzEndpoint = customQobuzEndpoint,
                                 bottomContentPadding = bottomPad,
                                 onSelectThemeMode = viewModel::selectThemeMode,
                                 onOpenCountryPicker = { showCountrySheet = true },
@@ -415,6 +419,7 @@ fun YMusicApp(
                                 onSelectQuality = viewModel::setAudioQuality,
                                 onSelectSpeed = { viewModel.playbackManager.setPlaybackSpeed(it) },
                                 onSetSleepTimer = { viewModel.playbackManager.setSleepTimer(it) },
+                                onSaveCustomProviderEndpoints = viewModel::saveCustomProviderEndpoints,
                                 onClearHistory = viewModel::clearListeningHistory,
                                 onClearSearchHistory = viewModel::clearSearchHistory
                             )
