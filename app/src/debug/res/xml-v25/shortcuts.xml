@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="search"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/search">
+        <intent
+            android:targetClass="com.peecock.ymusic.MainActivity"
+            android:targetPackage="com.peecock.ymusic"
+            android:action="com.peecock.ymusic.action.search" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="library"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/library">
+        <intent
+            android:targetClass="com.peecock.ymusic.MainActivity"
+            android:targetPackage="com.peecock.ymusic"
+            android:action="com.peecock.ymusic.action.library" />
+    </shortcut>
+</shortcuts>

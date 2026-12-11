@@ -1,0 +1,6 @@
+{
+  "name": "Mmusic",
+  "description": "Mmusic — Hi-Fi audio & HD music video player with 5-band Equalizer, AutoMix, synced lyrics, and local playlists.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

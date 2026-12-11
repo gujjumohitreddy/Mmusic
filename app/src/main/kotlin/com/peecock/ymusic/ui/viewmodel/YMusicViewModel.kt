@@ -1,0 +1,413 @@
+package com.peecock.ymusic.ui.viewmodel
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.peecock.ymusic.data.model.AudioQuality
+import com.peecock.ymusic.data.model.ContentCountries
+import com.peecock.ymusic.data.model.ContentCountry
+import com.peecock.ymusic.data.model.EqualizerPreset
+import com.peecock.ymusic.data.model.MoodCategories
+import com.peecock.ymusic.data.model.MoodCategory
+import com.peecock.ymusic.data.model.MusicSection
+import com.peecock.ymusic.data.model.PlaybackMode
+import com.peecock.ymusic.data.model.PlaylistSummary
+import com.peecock.ymusic.data.model.SearchFilter
+import com.peecock.ymusic.data.model.ThemeMode
+import com.peecock.ymusic.data.model.Track
+import com.peecock.ymusic.data.remote.YouTubeMusicClient
+import com.peecock.ymusic.data.repository.MusicRepository
+import com.peecock.ymusic.player.EqualizerUiState
+import com.peecock.ymusic.player.PlaybackManager
+import com.peecock.ymusic.player.PlaybackUiState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+sealed interface DiscoveryContentState {
+    data object Loading : DiscoveryContentState
+    data class Success(val sections: List<MusicSection>) : DiscoveryContentState
+    data class Error(val message: String) : DiscoveryContentState
+}
+
+data class HomeUiState(
+    val selectedMood: MoodCategory = MoodCategories.all.first(),
+    val content: DiscoveryContentState = DiscoveryContentState.Loading
+)
+
+data class SearchUiState(
+    val query: String = "",
+    val filter: SearchFilter = SearchFilter.SONGS,
+    val isLoading: Boolean = false,
+    val hasSearched: Boolean = false,
+    val results: List<Track> = emptyList(),
+    val errorMessage: String? = null
+)
+
+class YMusicViewModel(
+    private val appContext: Context,
+    private val repository: MusicRepository,
+    val playbackManager: PlaybackManager
+) : ViewModel() {
+
+    private val prefs by lazy {
+        appContext.getSharedPreferences("mornye_ymusic_prefs", Context.MODE_PRIVATE)
+    }
+
+    private val _themeMode = MutableStateFlow(loadSavedThemeMode())
+    val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+    private val _selectedCountries = MutableStateFlow(loadSavedCountries())
+    val selectedCountries: StateFlow<List<ContentCountry>> = _selectedCountries.asStateFlow()
+
+    private val _homeState = MutableStateFlow(HomeUiState())
+    val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
+
+    private val _searchState = MutableStateFlow(SearchUiState())
+    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
+    val playbackState: StateFlow<PlaybackUiState> = playbackManager.state
+    val equalizerState: StateFlow<EqualizerUiState> = playbackManager.equalizerState
+
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    val favorites: StateFlow<List<Track>> = repository.favorites
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
+    val favoriteIds: StateFlow<Set<String>> = favorites
+        .map { list -> list.mapTo(HashSet()) { it.id } }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptySet()
+        )
+
+    val history: StateFlow<List<Track>> = repository.history
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
+    val playlists: StateFlow<List<PlaylistSummary>> = repository.playlists
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
+    val searchHistory: StateFlow<List<String>> = repository.searchHistory
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
+    private var homeJob: Job? = null
+    private var searchJob: Job? = null
+
+    init {
+        loadHome(MoodCategories.all.first())
+    }
+
+    private fun loadSavedThemeMode(): ThemeMode {
+        val saved = runCatching { prefs.getString("theme_mode", null) }.getOrNull()
+        return ThemeMode.entries.firstOrNull { it.name == saved } ?: ThemeMode.MORNYE_DARK
+    }
+
+    private fun loadSavedCountries(): List<ContentCountry> {
+        val raw = runCatching { prefs.getString("selected_country_codes", null) }.getOrNull()
+        if (raw.isNullOrBlank()) return ContentCountries.defaultSelection()
+        val parsed = raw.split(",")
+            .mapNotNull { ContentCountries.byCode(it.trim()) }
+            .distinctBy { it.code }
+        return parsed.ifEmpty { ContentCountries.defaultSelection() }
+    }
+
+    private fun persistCountries(countries: List<ContentCountry>) {
+        val encoded = countries.joinToString(",") { it.code }
+        runCatching { prefs.edit().putString("selected_country_codes", encoded).apply() }
+    }
+
+    fun toggleCountry(country: ContentCountry) {
+        val current = _selectedCountries.value
+        val updated = if (current.any { it.code == country.code }) {
+            if (current.size <= 1) {
+                showMessage("Keep at least one country selected")
+                return
+            }
+            current.filterNot { it.code == country.code }
+        } else {
+            current + country
+        }
+        _selectedCountries.value = updated
+        persistCountries(updated)
+        loadHome(_homeState.value.selectedMood)
+    }
+
+    fun resetToIndiaOnly() {
+        val indiaOnly = ContentCountries.defaultSelection()
+        _selectedCountries.value = indiaOnly
+        persistCountries(indiaOnly)
+        loadHome(_homeState.value.selectedMood)
+        showMessage("Content region set to India")
+    }
+
+    fun selectThemeMode(mode: ThemeMode) {
+        _themeMode.value = mode
+        runCatching { prefs.edit().putString("theme_mode", mode.name).apply() }
+    }
+
+    fun selectMood(mood: MoodCategory) {
+        if (_homeState.value.selectedMood.id == mood.id &&
+            _homeState.value.content is DiscoveryContentState.Success
+        ) {
+            return
+        }
+        loadHome(mood)
+    }
+
+    fun refreshHome() {
+        loadHome(_homeState.value.selectedMood)
+    }
+
+    private fun loadHome(mood: MoodCategory) {
+        homeJob?.cancel()
+        _homeState.value = HomeUiState(
+            selectedMood = mood,
+            content = DiscoveryContentState.Loading
+        )
+        val activeCountries = _selectedCountries.value
+        homeJob = viewModelScope.launch {
+            runCatching {
+                repository.loadHomeDiscovery(
+                    moodQuery = mood.query,
+                    preferVideo = mood.preferVideo,
+                    countries = activeCountries,
+                    regionAwareMood = mood.regionAware
+                )
+            }.onSuccess { sections ->
+                if (sections.isEmpty()) {
+                    _homeState.update {
+                        it.copy(
+                            content = DiscoveryContentState.Error(
+                                "Could not load tracks right now. Check your connection and retry."
+                            )
+                        )
+                    }
+                } else {
+                    _homeState.update {
+                        it.copy(content = DiscoveryContentState.Success(sections))
+                    }
+                }
+            }.onFailure { err ->
+                _homeState.update {
+                    it.copy(
+                        content = DiscoveryContentState.Error(
+                            err.localizedMessage ?: "Network unavailable. Tap retry."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _searchState.update { it.copy(query = query) }
+        if (query.isBlank()) {
+            searchJob?.cancel()
+            _searchState.update {
+                it.copy(isLoading = false, hasSearched = false, results = emptyList(), errorMessage = null)
+            }
+        }
+    }
+
+    fun selectSearchFilter(filter: SearchFilter) {
+        _searchState.update { it.copy(filter = filter) }
+        if (_searchState.value.query.isNotBlank()) {
+            submitSearch(_searchState.value.query)
+        }
+    }
+
+    fun submitSearch(explicitQuery: String? = null) {
+        val query = (explicitQuery ?: _searchState.value.query).trim()
+        if (query.isEmpty()) return
+        searchJob?.cancel()
+        _searchState.update {
+            it.copy(query = query, isLoading = true, hasSearched = true, errorMessage = null)
+        }
+        val primaryRegion = _selectedCountries.value.firstOrNull()?.code ?: ContentCountries.DEFAULT_CODE
+        searchJob = viewModelScope.launch {
+            runCatching {
+                repository.searchTracks(query, _searchState.value.filter, primaryRegion)
+            }.onSuccess { tracks ->
+                _searchState.update {
+                    it.copy(isLoading = false, results = tracks, errorMessage = null)
+                }
+            }.onFailure { err ->
+                _searchState.update {
+                    it.copy(
+                        isLoading = false,
+                        results = emptyList(),
+                        errorMessage = err.localizedMessage ?: "Search failed. Please try again."
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteSearchQuery(query: String) {
+        viewModelScope.launch {
+            repository.deleteSearchQuery(query)
+        }
+    }
+
+    fun clearSearchHistory() {
+        viewModelScope.launch {
+            repository.clearSearchHistory()
+            showMessage("Search history cleared")
+        }
+    }
+
+    fun clearListeningHistory() {
+        viewModelScope.launch {
+            repository.clearHistory()
+            showMessage("Listening history cleared")
+        }
+    }
+
+    fun playTrack(
+        track: Track,
+        queue: List<Track> = listOf(track),
+        preferredMode: PlaybackMode? = null
+    ) {
+        playbackManager.playTrack(track, queue, preferredMode)
+    }
+
+    fun playTrackList(tracks: List<Track>, shuffle: Boolean = false) {
+        if (tracks.isEmpty()) return
+        val ordered = if (shuffle) tracks.shuffled() else tracks
+        playbackManager.playTrack(ordered.first(), ordered)
+    }
+
+    fun addToQueue(track: Track) {
+        playbackManager.addToQueue(track)
+        showMessage("Added \"${track.title}\" to queue")
+    }
+
+    fun startRadio(track: Track) {
+        playbackManager.startRadio(track)
+        showMessage("Starting radio for ${track.title}")
+    }
+
+    fun toggleFavorite(track: Track) {
+        viewModelScope.launch {
+            val isNowFav = repository.toggleFavorite(track)
+            showMessage(if (isNowFav) "Added to Favorites" else "Removed from Favorites")
+        }
+    }
+
+    fun createPlaylist(name: String, initialTrack: Track? = null) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            repository.createPlaylist(clean, initialTrack)
+            if (initialTrack != null) {
+                showMessage("Created \"$clean\" and added track")
+            } else {
+                showMessage("Playlist \"$clean\" created")
+            }
+        }
+    }
+
+    fun renamePlaylist(playlistId: String, newName: String) {
+        viewModelScope.launch {
+            repository.renamePlaylist(playlistId, newName)
+            showMessage("Playlist renamed")
+        }
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        viewModelScope.launch {
+            repository.deletePlaylist(playlistId)
+            showMessage("Playlist deleted")
+        }
+    }
+
+    fun observePlaylistSongs(playlistId: String): Flow<List<Track>> =
+        repository.observePlaylistSongs(playlistId)
+
+    fun addSongToPlaylist(playlistId: String, playlistName: String, track: Track) {
+        viewModelScope.launch {
+            repository.addSongToPlaylist(playlistId, track)
+            showMessage("Added to \"$playlistName\"")
+        }
+    }
+
+    fun removeSongFromPlaylist(playlistId: String, songId: String) {
+        viewModelScope.launch {
+            repository.removeSongFromPlaylist(playlistId, songId)
+            showMessage("Removed from playlist")
+        }
+    }
+
+    fun setAudioQuality(quality: AudioQuality) {
+        playbackManager.setAudioQuality(quality)
+        showMessage("Quality set to ${quality.label}")
+    }
+
+    fun setEqualizerEnabled(enabled: Boolean) {
+        playbackManager.equalizerEngine.setEnabled(enabled)
+    }
+
+    fun selectEqualizerPreset(preset: EqualizerPreset) {
+        playbackManager.equalizerEngine.selectPreset(preset)
+    }
+
+    fun setEqualizerBand(index: Int, levelDb: Float) {
+        playbackManager.equalizerEngine.setBandLevel(index, levelDb)
+    }
+
+    fun setBassBoost(percent: Int) {
+        playbackManager.equalizerEngine.setBassBoost(percent)
+    }
+
+    fun setVolumeNormalization(enabled: Boolean) {
+        playbackManager.equalizerEngine.setVolumeNormalization(enabled)
+    }
+
+    fun handleIncomingTextOrUrl(rawText: String?) {
+        if (rawText.isNullOrBlank()) return
+        val videoId = YouTubeMusicClient.extractYouTubeVideoId(rawText) ?: return
+        viewModelScope.launch {
+            val track = repository.fetchTrackByVideoId(videoId)
+            if (track != null) {
+                playbackManager.playTrack(track)
+            }
+        }
+    }
+
+    fun clearSnackbar() {
+        _snackbarMessage.value = null
+    }
+
+    private fun showMessage(msg: String) {
+        _snackbarMessage.value = msg
+    }
+
+    private companion object {
+        const val STOP_TIMEOUT_MILLIS = 5_000L
+    }
+}

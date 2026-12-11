@@ -1,0 +1,99 @@
+{
+  "entities": {
+    "FavoriteSong": {
+      "title": "FavoriteSong",
+      "description": "A song saved to a user's favorites list.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Track title (1-200 chars)." },
+        "artist": { "type": "string", "description": "Artist name (1-200 chars)." },
+        "album": { "type": "string", "description": "Optional album title (<= 200 chars)." },
+        "durationText": { "type": "string", "description": "Optional formatted duration (<= 32 chars)." },
+        "durationMs": { "type": "integer", "description": "Track duration in milliseconds (>= 0)." },
+        "thumbnailUrl": { "type": "string", "description": "Artwork URL (1-500 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["title", "artist", "durationMs", "thumbnailUrl", "createdAt", "updatedAt"]
+    },
+    "HistorySong": {
+      "title": "HistorySong",
+      "description": "A track played by the user with play count and recency timestamp.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Track title (1-200 chars)." },
+        "artist": { "type": "string", "description": "Artist name (1-200 chars)." },
+        "album": { "type": "string", "description": "Optional album title (<= 200 chars)." },
+        "durationText": { "type": "string", "description": "Optional formatted duration (<= 32 chars)." },
+        "durationMs": { "type": "integer", "description": "Track duration in milliseconds (>= 0)." },
+        "thumbnailUrl": { "type": "string", "description": "Artwork URL (1-500 chars)." },
+        "playCount": { "type": "integer", "description": "Number of times played (>= 1)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["title", "artist", "durationMs", "thumbnailUrl", "playCount", "createdAt", "updatedAt"]
+    },
+    "Playlist": {
+      "title": "Playlist",
+      "description": "A user-created music playlist.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Playlist name (1-100 chars)." },
+        "songCount": { "type": "integer", "description": "Cached count of songs in the playlist (>= 0)." },
+        "coverUrl": { "type": "string", "description": "Optional artwork URL for the playlist cover (<= 500 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["name", "songCount", "createdAt", "updatedAt"]
+    },
+    "PlaylistSong": {
+      "title": "PlaylistSong",
+      "description": "A track stored inside a user's playlist.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Track title (1-200 chars)." },
+        "artist": { "type": "string", "description": "Artist name (1-200 chars)." },
+        "album": { "type": "string", "description": "Optional album title (<= 200 chars)." },
+        "durationText": { "type": "string", "description": "Optional formatted duration (<= 32 chars)." },
+        "durationMs": { "type": "integer", "description": "Track duration in milliseconds (>= 0)." },
+        "thumbnailUrl": { "type": "string", "description": "Artwork URL (1-500 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["title", "artist", "durationMs", "thumbnailUrl", "createdAt", "updatedAt"]
+    },
+    "SearchHistoryEntry": {
+      "title": "SearchHistoryEntry",
+      "description": "A recent search query saved for a user.",
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "description": "Search query text (1-200 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["query", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/favorites/{songId}": {
+      "schema": { "$ref": "#/entities/FavoriteSong" },
+      "description": "User-scoped favorite tracks synced in Firestore."
+    },
+    "/users/{userId}/history/{songId}": {
+      "schema": { "$ref": "#/entities/HistorySong" },
+      "description": "User-scoped listening history tracks."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/Playlist" },
+      "description": "User-scoped custom playlists."
+    },
+    "/users/{userId}/playlists/{playlistId}/songs/{songId}": {
+      "schema": { "$ref": "#/entities/PlaylistSong" },
+      "description": "Tracks belonging to a specific user playlist."
+    },
+    "/users/{userId}/searchHistory/{entryId}": {
+      "schema": { "$ref": "#/entities/SearchHistoryEntry" },
+      "description": "User-scoped recent search queries."
+    }
+  }
+}
