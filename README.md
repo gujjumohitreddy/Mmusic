@@ -8,14 +8,11 @@
   </p>
 
   <p>
-    <a href="../../releases/latest/download/MohiMusic-latest.apk">
+    <a href="apk/MohiMusic-latest.apk?raw=true">
       <img src="https://img.shields.io/badge/Download_APK-MohiMusic--latest.apk-7C6BFF?style=for-the-badge&logo=android&logoColor=white" alt="Download MohiMusic APK" />
     </a>
-    <a href="../../releases">
-      <img src="https://img.shields.io/badge/GitHub-Releases-181717?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Releases" />
-    </a>
-    <a href="../../actions">
-      <img src="https://img.shields.io/badge/Auto_Build-GitHub_Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white" alt="GitHub Actions" />
+    <a href="apk/MohiMusic-latest.apk">
+      <img src="https://img.shields.io/badge/APK_File-View_in_Repo-181717?style=for-the-badge&logo=github&logoColor=white" alt="View APK File" />
     </a>
   </p>
 
@@ -37,13 +34,12 @@
 
 ## Direct APK Download
 
-- **Direct APK Link (Latest Build):** [Download MohiMusic-latest.apk](../../releases/latest/download/MohiMusic-latest.apk)
-- **All Builds & Release Notes:** [View GitHub Releases](../../releases)
-- **Build Workflow Status:** [View GitHub Actions](../../actions)
+- **Instant Direct APK Download:** [Download MohiMusic-latest.apk (24 MB)](apk/MohiMusic-latest.apk?raw=true)
+- **Open APK File Page (Backup):** [apk/MohiMusic-latest.apk](apk/MohiMusic-latest.apk)
 
 ### How to Install on Android
 
-1. Tap **[Download MohiMusic-latest.apk](../../releases/latest/download/MohiMusic-latest.apk)** above.
+1. Tap **[Download MohiMusic-latest.apk](apk/MohiMusic-latest.apk?raw=true)** above (or open [apk/MohiMusic-latest.apk](apk/MohiMusic-latest.apk) and tap **View raw / Download**).
 2. Open the downloaded `.apk` file on your Android phone.
 3. If prompted, allow installation from your browser or file manager, then tap **Install**.
 4. Open **MohiMusic** and start playing immediately — no login or signup needed.
