@@ -70,6 +70,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -127,7 +128,6 @@ import com.peecock.ymusic.ui.components.formatTimeMs
 import com.peecock.ymusic.ui.theme.dynamicAmbientColorFor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
-import okhttp3.OkHttpClient
 
 private enum class PlayerStageTab { AUDIO, VIDEO, LYRICS }
 
@@ -137,7 +137,6 @@ fun NowPlayingOverlay(
     playbackState: PlaybackUiState,
     progressFlow: StateFlow<PlaybackProgress>,
     exoPlayer: ExoPlayer,
-    okHttpClient: OkHttpClient,
     webPlayerController: YouTubeWebPlayerController,
     isFavorite: Boolean,
     isDownloaded: Boolean,
@@ -152,7 +151,7 @@ fun NowPlayingOverlay(
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
     onSetPlaybackMode: (PlaybackMode) -> Unit,
-    onVideoCandidateFailed: () -> Unit,
+    onSwitchSource: () -> Unit,
     onToggleAutoMix: () -> Unit,
     onOpenEqualizer: () -> Unit,
     onToggleFavorite: (Track) -> Unit,
@@ -314,7 +313,6 @@ fun NowPlayingOverlay(
             ) {
                 VideoPlayerSurface(
                     exoPlayer = exoPlayer,
-                    okHttpClient = okHttpClient,
                     webPlayerController = webPlayerController,
                     usingWebEngine = playbackState.usingWebEngine,
                     isPlaying = playbackState.isPlaying,
@@ -322,15 +320,11 @@ fun NowPlayingOverlay(
                     resolutionLabel = playbackState.videoResolutionLabel,
                     thumbnailUrl = track.thumbnailUrl,
                     onTogglePlayPause = { showFullscreenControls = !showFullscreenControls },
-                    ambientVideoUrl = playbackState.ambientVideoUrl,
                     hasFullVideoStream = playbackState.hasFullVideoStream,
-                    ambientVideoIsFullLength = playbackState.ambientVideoIsFullLength,
                     isResolvingVideo = playbackState.isResolvingVideo,
-                    positionMs = playbackProgress.positionMs,
                     isFullscreen = true,
                     onToggleFullscreen = ::exitFullscreenVideo,
                     onSeekBy = ::triggerSeekBy,
-                    onVideoCandidateFailed = onVideoCandidateFailed,
                     modifier = Modifier.fillMaxSize()
                 )
 
@@ -410,6 +404,33 @@ fun NowPlayingOverlay(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = Color.White,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color.White.copy(alpha = 0.16f),
+                                modifier = Modifier
+                                    .padding(end = 6.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(onClick = onSwitchSource)
+                                    .testTag("fullscreen_switch_source")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SwapHoriz,
+                                        contentDescription = stringResource(R.string.switch_source),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = playbackState.activeSourceLabel ?: stringResource(R.string.switch_source),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White
                                     )
                                 }
                             }
@@ -739,37 +760,73 @@ fun NowPlayingOverlay(
 
                             Spacer(modifier = Modifier.height(14.dp))
 
-                            // Mornye Hi-Res Codec & Audio Quality Badge
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .clickable(onClick = onOpenEqualizer)
-                                    .testTag("now_playing_quality_badge")
+                            // Mornye Hi-Res Codec Badge + One-Tap Switch Source Pill
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable(onClick = onOpenEqualizer)
+                                        .testTag("now_playing_quality_badge")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.HighQuality,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = playbackState.audioCodecLabel ?: "Hi-Fi Audio Stream",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    if (playbackState.isPlaying) {
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        AnimatedWaveBars(
-                                            isPlaying = true,
-                                            color = MaterialTheme.colorScheme.primary
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.HighQuality,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = playbackState.audioCodecLabel ?: "Hi-Fi Audio Stream",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (playbackState.isPlaying) {
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            AnimatedWaveBars(
+                                                isPlaying = true,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable(onClick = onSwitchSource)
+                                        .testTag("now_playing_switch_source")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SwapHoriz,
+                                            contentDescription = stringResource(R.string.switch_source),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = playbackState.activeSourceLabel ?: stringResource(R.string.switch_source),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            maxLines = 1
                                         )
                                     }
                                 }
@@ -785,7 +842,6 @@ fun NowPlayingOverlay(
                         ) {
                             VideoPlayerSurface(
                                 exoPlayer = exoPlayer,
-                                okHttpClient = okHttpClient,
                                 webPlayerController = webPlayerController,
                                 usingWebEngine = playbackState.usingWebEngine,
                                 isPlaying = playbackState.isPlaying,
@@ -793,27 +849,54 @@ fun NowPlayingOverlay(
                                 resolutionLabel = playbackState.videoResolutionLabel,
                                 thumbnailUrl = track.thumbnailUrl,
                                 onTogglePlayPause = onPlayPause,
-                                ambientVideoUrl = playbackState.ambientVideoUrl,
                                 hasFullVideoStream = playbackState.hasFullVideoStream,
-                                ambientVideoIsFullLength = playbackState.ambientVideoIsFullLength,
                                 isResolvingVideo = playbackState.isResolvingVideo,
-                                positionMs = playbackProgress.positionMs,
                                 isFullscreen = false,
                                 onToggleFullscreen = ::enterFullscreenVideo,
                                 onSeekBy = ::triggerSeekBy,
-                                onVideoCandidateFailed = onVideoCandidateFailed,
-                                modifier = if (isLandscape) Modifier.widthIn(max = 360.dp) else Modifier
+                                modifier = if (isLandscape) Modifier.widthIn(max = 336.dp) else Modifier
                             )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = when {
-                                    playbackState.isResolvingVideo -> "Loading HD music video..."
-                                    playbackState.hasVideoStream -> "Double-tap sides to seek 10s • Tap icon for Fullscreen"
-                                    else -> "Audio-only track — showing cover artwork"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = when {
+                                        playbackState.isResolvingVideo -> "Loading HD video..."
+                                        playbackState.hasVideoStream -> playbackState.activeSourceLabel ?: "HD Video Ready"
+                                        else -> "Audio-only track"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable(onClick = onSwitchSource)
+                                        .testTag("video_switch_source_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SwapHoriz,
+                                            contentDescription = stringResource(R.string.switch_source),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = stringResource(R.string.switch_source),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 

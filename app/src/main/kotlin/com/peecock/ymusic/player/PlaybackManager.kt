@@ -30,8 +30,8 @@ import com.peecock.ymusic.data.model.ResolvedMediaStream
 import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import com.peecock.ymusic.data.repository.MusicRepository
-import java.io.File
 import com.peecock.ymusic.service.PlayerService
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import java.io.File
 
 data class PlaybackProgress(
     val positionMs: Long = 0L,
@@ -68,13 +69,11 @@ data class PlaybackUiState(
     val defaultPlaybackMode: PlaybackMode = PlaybackMode.AUDIO,
     val autoMixEnabled: Boolean = true,
     val crossfadeSeconds: Int = 4,
+    val activeSourceLabel: String? = null,
     val audioCodecLabel: String? = null,
     val videoResolutionLabel: String? = null,
     val hasVideoStream: Boolean = false,
     val hasFullVideoStream: Boolean = false,
-    val ambientVideoUrl: String? = null,
-    val fallbackVideoUrls: List<String> = emptyList(),
-    val ambientVideoIsFullLength: Boolean = false,
     val isResolvingVideo: Boolean = false,
     val sleepTimerRemainingMs: Long? = null,
     val lyrics: LyricsResult = LyricsResult(),
@@ -91,7 +90,17 @@ class PlaybackManager(
     val equalizerEngine: EqualizerEngine = EqualizerEngine(),
     val webPlayerController: YouTubeWebPlayerController = YouTubeWebPlayerController(context)
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val exceptionHandler = CoroutineExceptionHandler { _, _ ->
+        _state.update {
+            it.copy(
+                isResolvingStream = false,
+                isResolvingVideo = false,
+                isBuffering = false
+            )
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
 
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
@@ -103,7 +112,6 @@ class PlaybackManager(
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var resolveJob: Job? = null
-    private var videoLookupJob: Job? = null
     private var lyricsJob: Job? = null
     private var progressJob: Job? = null
     private var sleepTimerJob: Job? = null
@@ -113,8 +121,7 @@ class PlaybackManager(
     private var prefetchJob: Job? = null
 
     private var activeStream: ResolvedMediaStream? = null
-    private var failedClientsForTrack = mutableSetOf<String>()
-    private var blockedWebVideoIds = mutableSetOf<String>()
+    private val failedClientsForTrack = mutableSetOf<String>()
     private var usedDirectWatchForTrack = false
     private var autoMixTriggeredForTrackId: String? = null
     private var prefetchedForTrackId: String? = null
@@ -149,6 +156,7 @@ class PlaybackManager(
                         it.copy(
                             isBuffering = false,
                             isResolvingStream = false,
+                            isResolvingVideo = false,
                             durationMs = duration,
                             errorMessage = null
                         )
@@ -183,8 +191,7 @@ class PlaybackManager(
             repository.invalidateStreamCache(track.id)
         }
         val resumePos = _progress.value.positionMs.coerceAtLeast(0L)
-        // Retry up to 5 alternate verified native sources (NewPipeExtractor / Mornye HiFi / YouTube / Invidious / Piped / JioSaavn / Dailymotion / PeerTube / Vimeo / SoundCloud / Bandcamp / Audius / Archive)
-        if (failedClientsForTrack.size <= 5) {
+        if (failedClientsForTrack.size <= 3) {
             startPlaybackForTrack(
                 track = track,
                 resumePositionMs = resumePos,
@@ -193,7 +200,6 @@ class PlaybackManager(
             )
             return
         }
-        // Final seamless fallback to built-in direct YouTube Audio & HD Video WebView engine
         startWebEnginePlayback(
             track = track,
             resumePositionMs = resumePos,
@@ -201,18 +207,24 @@ class PlaybackManager(
         )
     }
 
+    /**
+     * Gentle stall detector: waits 11 seconds and ONLY fails over if BOTH playback position AND
+     * bufferedPosition failed to advance. Healthy buffering on slower networks is never interrupted.
+     */
     private fun scheduleExoBufferingWatchdog() {
         bufferingWatchdogJob?.cancel()
         val trackId = _state.value.currentTrack?.id ?: return
         val startPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val startBuffered = exoPlayer.bufferedPosition.coerceAtLeast(0L)
         bufferingWatchdogJob = scope.launch {
-            delay(5_000L)
+            delay(11_000L)
             val ui = _state.value
             if (!ui.usingWebEngine &&
                 ui.currentTrack?.id == trackId &&
                 exoPlayer.playWhenReady &&
                 exoPlayer.playbackState == Player.STATE_BUFFERING &&
-                exoPlayer.currentPosition <= startPos + 250L
+                exoPlayer.currentPosition <= startPos + 250L &&
+                exoPlayer.bufferedPosition <= startBuffered + 1_500L
             ) {
                 failoverCurrentExoSource()
             }
@@ -234,7 +246,7 @@ class PlaybackManager(
         val preferVideo = ui.playbackMode == PlaybackMode.VIDEO
         prefetchJob?.cancel()
         prefetchJob = scope.launch {
-            delay(1_200L)
+            delay(2_000L)
             runCatching {
                 repository.prefetchMediaStream(
                     track = nextTrack,
@@ -251,6 +263,7 @@ class PlaybackManager(
             _state.update {
                 it.copy(
                     isResolvingStream = false,
+                    isResolvingVideo = false,
                     errorMessage = null
                 )
             }
@@ -263,6 +276,7 @@ class PlaybackManager(
                     isPlaying = isPlaying,
                     isBuffering = isBuffering,
                     isResolvingStream = false,
+                    isResolvingVideo = false,
                     errorMessage = null
                 )
             }
@@ -289,12 +303,8 @@ class PlaybackManager(
         override fun onEmbedBlocked(videoId: String, errorCode: Int) {
             if (!_state.value.usingWebEngine) return
             val track = _state.value.currentTrack ?: return
-            blockedWebVideoIds.add(videoId)
-
             embedRecoveryJob?.cancel()
             embedRecoveryJob = scope.launch {
-                // Immediately switch to direct mobile YouTube watch for the EXACT track.id
-                // (never search for random alternate uploads that mismatch the video or delay startup)
                 if (!usedDirectWatchForTrack && _state.value.currentTrack?.id == track.id) {
                     usedDirectWatchForTrack = true
                     webPlayerController.loadDirectMobileWatch(
@@ -310,7 +320,7 @@ class PlaybackManager(
                             isPlaying = false,
                             isBuffering = false,
                             isResolvingStream = false,
-                            errorMessage = "Playback restricted for this upload. Tap Retry or try another track."
+                            errorMessage = "Source restricted this upload. Tap Switch Source or Retry."
                         )
                     }
                 }
@@ -357,13 +367,11 @@ class PlaybackManager(
                 playbackMode = targetMode,
                 isResolvingStream = true,
                 isBuffering = true,
+                activeSourceLabel = null,
                 audioCodecLabel = null,
                 videoResolutionLabel = null,
                 hasVideoStream = false,
                 hasFullVideoStream = false,
-                ambientVideoUrl = null,
-                fallbackVideoUrls = emptyList(),
-                ambientVideoIsFullLength = false,
                 isResolvingVideo = targetMode == PlaybackMode.VIDEO,
                 errorMessage = null
             )
@@ -372,7 +380,7 @@ class PlaybackManager(
 
         if (effectiveQueue.size == 1) {
             scope.launch {
-                val related = repository.fetchRelatedTracks(track.id)
+                val related = runCatching { repository.fetchRelatedTracks(track.id) }.getOrDefault(emptyList())
                 if (related.isNotEmpty()) {
                     _state.update { current ->
                         if (current.currentTrack?.id == track.id && current.queue.size == 1) {
@@ -400,10 +408,9 @@ class PlaybackManager(
 
         ensureServiceSessionBound()
         resolveJob?.cancel()
-        videoLookupJob?.cancel()
         embedRecoveryJob?.cancel()
+        cancelExoBufferingWatchdog()
         failedClientsForTrack.clear()
-        blockedWebVideoIds.clear()
         usedDirectWatchForTrack = false
         autoMixTriggeredForTrackId = null
         webPlayerController.stopAndMute()
@@ -431,13 +438,11 @@ class PlaybackManager(
                 usingWebEngine = false,
                 isResolvingStream = false,
                 isBuffering = true,
+                activeSourceLabel = "Offline File",
                 audioCodecLabel = localStream.audioCodecLabel,
                 videoResolutionLabel = localStream.videoResolutionLabel,
                 hasVideoStream = isVideoFile,
                 hasFullVideoStream = isVideoFile,
-                ambientVideoUrl = null,
-                fallbackVideoUrls = emptyList(),
-                ambientVideoIsFullLength = false,
                 isResolvingVideo = false,
                 errorMessage = null
             )
@@ -468,13 +473,11 @@ class PlaybackManager(
                 durationMs = track.durationMs,
                 isResolvingStream = true,
                 isBuffering = true,
+                activeSourceLabel = null,
                 audioCodecLabel = null,
                 videoResolutionLabel = null,
                 hasVideoStream = false,
                 hasFullVideoStream = false,
-                ambientVideoUrl = null,
-                fallbackVideoUrls = emptyList(),
-                ambientVideoIsFullLength = false,
                 isResolvingVideo = _state.value.playbackMode == PlaybackMode.VIDEO,
                 errorMessage = null
             )
@@ -487,7 +490,6 @@ class PlaybackManager(
         val ui = _state.value
         _state.update { it.copy(playbackMode = mode) }
 
-        // Web engine already streams both exact audio & HD video continuously with zero reload
         if (ui.usingWebEngine) return
 
         val track = ui.currentTrack ?: return
@@ -495,23 +497,17 @@ class PlaybackManager(
         val savedPosition = exoPlayer.currentPosition.coerceAtLeast(0L)
         val wasPlaying = exoPlayer.isPlaying || exoPlayer.playWhenReady
 
-        // Switching Audio -> Video when current stream is audio-only (e.g. JioSaavn):
-        // Resolve the EXACT synchronized video+audio stream for track.id at savedPosition
-        // instead of attaching a separate unsynced video clip.
         if (mode == PlaybackMode.VIDEO && (stream == null || !stream.hasFullVideo)) {
             _state.update {
                 it.copy(
                     isResolvingVideo = true,
-                    isBuffering = true,
-                    ambientVideoUrl = null,
-                    fallbackVideoUrls = emptyList(),
-                    ambientVideoIsFullLength = false
+                    isBuffering = true
                 )
             }
             startPlaybackForTrack(
                 track = track,
                 resumePositionMs = savedPosition,
-                resetFailures = false,
+                resetFailures = true,
                 fadeIn = false
             )
             return
@@ -528,34 +524,35 @@ class PlaybackManager(
         }
     }
 
-    fun advanceToNextVideoCandidate() {
-        val current = _state.value
-        val nextUrl = current.fallbackVideoUrls.firstOrNull()
-        val remaining = current.fallbackVideoUrls.drop(1)
-        if (nextUrl != null) {
-            activeStream = activeStream?.copy(
-                ambientVideoUrl = nextUrl,
-                fallbackVideoUrls = remaining,
-                ambientVideoIsFullLength = false
-            )
-            _state.update {
-                it.copy(
-                    ambientVideoUrl = nextUrl,
-                    fallbackVideoUrls = remaining,
-                    ambientVideoIsFullLength = false,
-                    hasVideoStream = true,
-                    videoResolutionLabel = "HD Video"
-                )
-            }
-        } else {
-            _state.update {
-                it.copy(
-                    ambientVideoUrl = null,
-                    fallbackVideoUrls = emptyList(),
-                    hasVideoStream = it.hasFullVideoStream
-                )
-            }
+    /**
+     * Immediately hops the current track to the next verified native provider at the current
+     * timestamp—giving users instant manual control if any source lags or mismatches.
+     */
+    fun switchPlaybackSource() {
+        val track = _state.value.currentTrack ?: return
+        val resumePos = _progress.value.positionMs.coerceAtLeast(0L)
+        val currentSource = activeStream?.sourceClient
+        if (currentSource != null) {
+            failedClientsForTrack.add(currentSource)
+        } else if (_state.value.usingWebEngine) {
+            // Cycle back to native providers cleanly
+            failedClientsForTrack.clear()
         }
+        repository.invalidateStreamCache(track.id)
+        _state.update {
+            it.copy(
+                errorMessage = null,
+                isResolvingStream = true,
+                isBuffering = true,
+                isResolvingVideo = it.playbackMode == PlaybackMode.VIDEO
+            )
+        }
+        startPlaybackForTrack(
+            track = track,
+            resumePositionMs = resumePos,
+            resetFailures = false,
+            fadeIn = false
+        )
     }
 
     fun setDefaultPlaybackMode(mode: PlaybackMode) {
@@ -687,7 +684,6 @@ class PlaybackManager(
         cancelExoBufferingWatchdog()
         sleepTimerJob?.cancel()
         resolveJob?.cancel()
-        videoLookupJob?.cancel()
         lyricsJob?.cancel()
         fadeInJob?.cancel()
         embedRecoveryJob?.cancel()
@@ -696,7 +692,6 @@ class PlaybackManager(
         autoMixTriggeredForTrackId = null
         prefetchedForTrackId = null
         failedClientsForTrack.clear()
-        blockedWebVideoIds.clear()
         usedDirectWatchForTrack = false
         webPlayerController.stopAndMute()
         runCatching {
@@ -808,18 +803,17 @@ class PlaybackManager(
         ensureServiceSessionBound()
         cancelExoBufferingWatchdog()
         resolveJob?.cancel()
-        videoLookupJob?.cancel()
         embedRecoveryJob?.cancel()
         fadeInJob?.cancel()
-        // Immediately silence both playback engines so two songs can NEVER mix or overlap
+
         webPlayerController.stopAndMute()
         runCatching {
             exoPlayer.playWhenReady = false
             exoPlayer.stop()
         }
+
         if (resetFailures) {
             failedClientsForTrack.clear()
-            blockedWebVideoIds.clear()
             usedDirectWatchForTrack = false
             loadLyricsForTrack(track)
             scope.launch {
@@ -831,7 +825,6 @@ class PlaybackManager(
             val quality = _state.value.audioQuality
             val preferFullVideo = _state.value.playbackMode == PlaybackMode.VIDEO
 
-            // Prefer saved offline file when available for instant zero-buffering playback
             if ("LOCAL_DOWNLOAD" !in failedClientsForTrack) {
                 val localDownload = runCatching {
                     repository.findLocalDownloadForTrack(track.id, preferVideo = preferFullVideo)
@@ -853,13 +846,11 @@ class PlaybackManager(
                         _state.update {
                             it.copy(
                                 usingWebEngine = false,
+                                activeSourceLabel = "Offline File",
                                 audioCodecLabel = localStream.audioCodecLabel,
                                 videoResolutionLabel = localStream.videoResolutionLabel,
                                 hasVideoStream = isVideoFile,
                                 hasFullVideoStream = isVideoFile,
-                                ambientVideoUrl = null,
-                                fallbackVideoUrls = emptyList(),
-                                ambientVideoIsFullLength = false,
                                 isResolvingVideo = false,
                                 errorMessage = null
                             )
@@ -884,19 +875,16 @@ class PlaybackManager(
                 skipClients = failedClientsForTrack.toSet()
             )
             streamResult.onSuccess { stream ->
-                // Stop web engine before handing off to native ExoPlayer
                 webPlayerController.stopAndMute()
                 activeStream = stream
                 _state.update {
                     it.copy(
                         usingWebEngine = false,
+                        activeSourceLabel = formatSourceLabel(stream.sourceClient),
                         audioCodecLabel = stream.audioCodecLabel,
                         videoResolutionLabel = stream.videoResolutionLabel,
-                        hasVideoStream = stream.hasVideo,
+                        hasVideoStream = stream.hasFullVideo,
                         hasFullVideoStream = stream.hasFullVideo,
-                        ambientVideoUrl = stream.ambientVideoUrl,
-                        fallbackVideoUrls = stream.fallbackVideoUrls,
-                        ambientVideoIsFullLength = stream.ambientVideoIsFullLength,
                         isResolvingVideo = false,
                         errorMessage = null
                     )
@@ -910,48 +898,11 @@ class PlaybackManager(
                     fadeIn = fadeIn
                 )
             }.onFailure {
-                // Direct JioSaavn & YouTube streams unavailable:
-                // seamlessly start the built-in YouTube Audio & HD Video WebView Engine
                 startWebEnginePlayback(
                     track = track,
                     resumePositionMs = resumePositionMs,
                     fadeIn = fadeIn
                 )
-            }
-        }
-    }
-
-    private fun resolveVideoForCurrentTrack(track: Track, preferredVlink: String?) {
-        videoLookupJob?.cancel()
-        _state.update { it.copy(isResolvingVideo = true) }
-        videoLookupJob = scope.launch {
-            val candidates = runCatching {
-                repository.resolveVideoCandidatesForTrack(track, preferredVlink)
-            }.getOrDefault(emptyList())
-
-            if (_state.value.currentTrack?.id != track.id) return@launch
-
-            val primary = candidates.firstOrNull()
-            val fallbacks = candidates.drop(1).map { it.url }
-            if (primary != null) {
-                activeStream = activeStream?.copy(
-                    ambientVideoUrl = primary.url,
-                    fallbackVideoUrls = fallbacks,
-                    ambientVideoIsFullLength = primary.isFullLength,
-                    videoResolutionLabel = primary.resolutionLabel
-                )
-                _state.update {
-                    it.copy(
-                        ambientVideoUrl = primary.url,
-                        fallbackVideoUrls = fallbacks,
-                        ambientVideoIsFullLength = primary.isFullLength,
-                        hasVideoStream = true,
-                        videoResolutionLabel = primary.resolutionLabel,
-                        isResolvingVideo = false
-                    )
-                }
-            } else {
-                _state.update { it.copy(isResolvingVideo = false) }
             }
         }
     }
@@ -962,6 +913,7 @@ class PlaybackManager(
         fadeIn: Boolean
     ) {
         stopProgressTicker()
+        cancelExoBufferingWatchdog()
         runCatching {
             exoPlayer.playWhenReady = false
             exoPlayer.stop()
@@ -978,10 +930,8 @@ class PlaybackManager(
                 isBuffering = true,
                 hasVideoStream = true,
                 hasFullVideoStream = true,
-                ambientVideoUrl = null,
-                fallbackVideoUrls = emptyList(),
-                ambientVideoIsFullLength = false,
-                audioCodecLabel = "YouTube Hi-Fi Stream",
+                activeSourceLabel = "YouTube Web",
+                audioCodecLabel = "YouTube Web Stream",
                 videoResolutionLabel = "HD",
                 errorMessage = null
             )
@@ -1045,11 +995,9 @@ class PlaybackManager(
         val mediaSource = when (mode) {
             PlaybackMode.VIDEO -> {
                 when {
-                    // Single adaptive HLS manifest scales seamlessly up to HD/4K with single-socket frame-accurate A/V sync
                     !stream.hlsManifestUrl.isNullOrBlank() -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.hlsManifestUrl))
                     }
-                    // Single muxed progressive MP4 in Auto/Data-Saver starts in <1s with locked A/V sync
                     quality != AudioQuality.HIGH && !stream.muxedVideoUrl.isNullOrBlank() -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.muxedVideoUrl))
                     }
@@ -1057,8 +1005,8 @@ class PlaybackManager(
                         val videoItem = buildItem("${track.id}_v", stream.videoUrl)
                         val audioItem = buildItem("${track.id}_a", stream.audioUrl)
                         MergingMediaSource(
-                            /* adjustPeriodTimeOffsets = */ true,
-                            /* clipDurations = */ true,
+                            true,
+                            true,
                             mediaSourceFactory.createMediaSource(videoItem),
                             mediaSourceFactory.createMediaSource(audioItem)
                         )
@@ -1130,7 +1078,6 @@ class PlaybackManager(
 
     private fun evaluateAutoMix(pos: Long, dur: Long, isWebEngine: Boolean) {
         val ui = _state.value
-        // Never crossfade/mix during video playback so video tracks stay clean and isolated
         if (ui.playbackMode == PlaybackMode.VIDEO) return
         val crossfadeMs = ui.crossfadeSeconds * 1000L
         val hasNextTrack = ui.queue.size > 1 &&
@@ -1167,7 +1114,7 @@ class PlaybackManager(
                     ?: _state.value.durationMs
                 _progress.value = PlaybackProgress(positionMs = pos, durationMs = dur)
                 evaluateAutoMix(pos, dur, isWebEngine = false)
-                delay(350L)
+                delay(400L)
             }
         }
     }
@@ -1177,21 +1124,21 @@ class PlaybackManager(
         progressJob = null
     }
 
-    fun release() {
-        stopProgressTicker()
-        cancelExoBufferingWatchdog()
-        sleepTimerJob?.cancel()
-        resolveJob?.cancel()
-        videoLookupJob?.cancel()
-        lyricsJob?.cancel()
-        fadeInJob?.cancel()
-        embedRecoveryJob?.cancel()
-        prefetchJob?.cancel()
-        exoPlayer.removeListener(playerListener)
-        webPlayerController.setListener(null)
-        webPlayerController.release()
-        equalizerEngine.release()
-        controllerFuture?.let { MediaController.releaseFuture(it) }
-        controllerFuture = null
+    private fun formatSourceLabel(sourceClient: String): String = when (sourceClient.uppercase()) {
+        "NEWPIPE_YT" -> "NewPipe • YouTube"
+        "JIOSAAVN" -> "JioSaavn"
+        "MORNYE_HIFI" -> "Mornye HiFi"
+        "MORNYE_QOBUZ" -> "Mornye Qobuz"
+        "NEWPIPE_SC", "SOUNDCLOUD" -> "SoundCloud"
+        "NEWPIPE_BC" -> "Bandcamp"
+        "DAILYMOTION" -> "Dailymotion HD"
+        "PEERTUBE" -> "PeerTube"
+        "VIMEO" -> "Vimeo HD"
+        "AUDIUS" -> "Audius"
+        "ARCHIVE_ORG" -> "Archive.org"
+        "INVIDIOUS" -> "Invidious"
+        "PIPED" -> "Piped"
+        "LOCAL_DOWNLOAD" -> "Offline File"
+        else -> "InnerTube"
     }
 }

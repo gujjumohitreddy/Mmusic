@@ -538,34 +538,22 @@ class YouTubeMusicClient {
             }
         }
 
-        // Fast non-blocking visitor lookup (<= 900ms) so cold starts never stall playback
-        val visitor = withTimeoutOrNull(900L) { getOrFetchVisitorData() }
+        // Fast non-blocking visitor lookup (<= 750ms) so cold starts never stall playback
+        val visitor = withTimeoutOrNull(750L) { getOrFetchVisitorData() }
 
-        // True first-success parallel race across ALL healthy InnerTube profiles + Invidious + Piped
-        // endpoints. Unhealthy/403 endpoints cool down automatically so subsequent tracks start fast.
-        val resolved: ResolvedMediaStream? = withTimeoutOrNull(4_200L) {
+        // Wave 1: Race top 3 healthy InnerTube profiles only (keeps socket count tiny & fast)
+        val wave1: ResolvedMediaStream? = withTimeoutOrNull(3_600L) {
             coroutineScope {
                 val eligibleProfiles = playerProfiles.filter { it.label !in skipClients }
                 val activeProfiles = (eligibleProfiles.filter { isSourceHealthy(it.label) }
                     .ifEmpty { eligibleProfiles })
-                    .take(9)
-
-                val invList = if ("INVIDIOUS" !in skipClients) {
-                    (invidiousInstances.filter { isSourceHealthy(it) }.ifEmpty { invidiousInstances }).take(5)
-                } else emptyList()
-
-                val pipedList = if ("PIPED" !in skipClients) {
-                    (pipedInstances.filter { isSourceHealthy(it) }.ifEmpty { pipedInstances }).take(5)
-                } else emptyList()
-
-                val totalTasks = activeProfiles.size + invList.size + pipedList.size
-                if (totalTasks == 0) return@coroutineScope null
+                    .take(3)
+                if (activeProfiles.isEmpty()) return@coroutineScope null
 
                 val results = Channel<ResolvedMediaStream?>(Channel.UNLIMITED)
-
                 activeProfiles.forEach { profile ->
                     launch {
-                        val stream = withTimeoutOrNull(3_600L) {
+                        val stream = withTimeoutOrNull(3_200L) {
                             runCatching {
                                 resolveViaInnerTubeProfile(videoId, profile, visitor, quality, maxVideoHeight)
                             }.getOrNull()?.let { sanitizePlayableStream(it, preferFullVideo) }
@@ -574,9 +562,48 @@ class YouTubeMusicClient {
                         results.trySend(stream)
                     }
                 }
+
+                var bestAudioOnly: ResolvedMediaStream? = null
+                var received = 0
+                while (received < activeProfiles.size) {
+                    val next = withTimeoutOrNull(3_300L) { results.receive() } ?: break
+                    received++
+                    if (next != null) {
+                        if (!preferFullVideo || next.hasFullVideo) {
+                            coroutineContext.cancelChildren()
+                            return@coroutineScope next
+                        }
+                        if (bestAudioOnly == null) bestAudioOnly = next
+                    }
+                }
+                coroutineContext.cancelChildren()
+                bestAudioOnly
+            }
+        }
+
+        if (wave1 != null && (!preferFullVideo || wave1.hasFullVideo)) {
+            cacheStream(cacheKey, wave1)
+            return@withContext Result.success(wave1)
+        }
+
+        // Wave 2: Only if Wave 1 failed (or lacked video), probe top 2 healthy Invidious + 2 Piped mirrors
+        val wave2: ResolvedMediaStream? = withTimeoutOrNull(3_800L) {
+            coroutineScope {
+                val invList = if ("INVIDIOUS" !in skipClients) {
+                    (invidiousInstances.filter { isSourceHealthy(it) }.ifEmpty { invidiousInstances }).take(2)
+                } else emptyList()
+
+                val pipedList = if ("PIPED" !in skipClients) {
+                    (pipedInstances.filter { isSourceHealthy(it) }.ifEmpty { pipedInstances }).take(2)
+                } else emptyList()
+
+                val totalTasks = invList.size + pipedList.size
+                if (totalTasks == 0) return@coroutineScope null
+
+                val results = Channel<ResolvedMediaStream?>(Channel.UNLIMITED)
                 invList.forEach { instance ->
                     launch {
-                        val stream = withTimeoutOrNull(3_600L) {
+                        val stream = withTimeoutOrNull(3_400L) {
                             runCatching {
                                 resolveViaInvidious(instance, videoId, quality, maxVideoHeight)
                             }.getOrNull()?.let { sanitizePlayableStream(it, preferFullVideo) }
@@ -587,7 +614,7 @@ class YouTubeMusicClient {
                 }
                 pipedList.forEach { instance ->
                     launch {
-                        val stream = withTimeoutOrNull(3_600L) {
+                        val stream = withTimeoutOrNull(3_400L) {
                             runCatching {
                                 resolveViaPiped(instance, videoId, quality, maxVideoHeight)
                             }.getOrNull()?.let { sanitizePlayableStream(it, preferFullVideo) }
@@ -599,37 +626,24 @@ class YouTubeMusicClient {
 
                 var bestAudioOnly: ResolvedMediaStream? = null
                 var received = 0
-                var audioOnlyDeadlineMs = 0L
-
                 while (received < totalTasks) {
-                    val waitMs = if (bestAudioOnly != null) {
-                        (audioOnlyDeadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
-                    } else {
-                        3_800L
-                    }
-                    val next = withTimeoutOrNull(waitMs) { results.receive() }
-                    if (next == null && bestAudioOnly != null && System.currentTimeMillis() >= audioOnlyDeadlineMs) {
-                        break
-                    }
+                    val next = withTimeoutOrNull(3_500L) { results.receive() } ?: break
                     received++
                     if (next != null) {
                         if (!preferFullVideo || next.hasFullVideo) {
                             coroutineContext.cancelChildren()
                             return@coroutineScope next
                         }
-                        if (bestAudioOnly == null) {
-                            bestAudioOnly = next
-                            audioOnlyDeadlineMs = System.currentTimeMillis() + 700L
-                        }
+                        if (bestAudioOnly == null) bestAudioOnly = next
                     }
                 }
-
                 coroutineContext.cancelChildren()
                 bestAudioOnly
             }
         }
 
-        if (resolved != null) {
+        val resolved = wave2 ?: wave1
+        if (resolved != null && (!preferFullVideo || resolved.hasFullVideo)) {
             cacheStream(cacheKey, resolved)
             return@withContext Result.success(resolved)
         }

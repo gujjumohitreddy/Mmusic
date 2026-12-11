@@ -6,6 +6,7 @@ import com.peecock.ymusic.data.model.AudioDownloadFormat
 import com.peecock.ymusic.data.model.ContentCountries
 import com.peecock.ymusic.data.model.EqualizerPresets
 import com.peecock.ymusic.data.model.PlaybackMode
+import com.peecock.ymusic.data.model.ProviderIds
 import com.peecock.ymusic.data.model.ResolvedMediaStream
 import com.peecock.ymusic.data.model.SearchFilter
 import com.peecock.ymusic.data.model.ThemeMode
@@ -14,6 +15,7 @@ import com.peecock.ymusic.data.model.VideoDownloadQuality
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
 import com.peecock.ymusic.data.remote.MornyeProvidersClient
+import com.peecock.ymusic.data.remote.MornyeRegistryClient
 import com.peecock.ymusic.data.remote.NewPipeStreamClient
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
@@ -393,5 +395,50 @@ class YMusicAppTest {
             "https://cdn.example.com/lossless.flac",
             MornyeProvidersClient.parseHifiTrackStreamUrl(Json.parseToJsonElement(manifestJson))
         )
+    }
+
+    @Test
+    fun mornyeRegistryNormalizationAndCatalogParsingWorkCorrectly() {
+        val rawUrl = MornyeRegistryClient.normalizeRepositoryUrlToRawRegistry(
+            "https://github.com/mornyeapp/Mornye-Extension"
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry.json",
+            rawUrl
+        )
+
+        val directJsonUrl = MornyeRegistryClient.normalizeRepositoryUrlToRawRegistry(
+            "https://example.org/custom/registry-unified.json"
+        )
+        assertEquals("https://example.org/custom/registry-unified.json", directJsonUrl)
+
+        val sampleRegistry = """
+            {
+              "extensions": [
+                {
+                  "id": "tidal-hifi-web",
+                  "name": "Tidal HiFi Web",
+                  "version": "1.2.0",
+                  "description": "Lossless audio via HiFi-API",
+                  "author": "Mornye",
+                  "category": "streaming"
+                },
+                {
+                  "id": "lrclib-lyrics",
+                  "name": "LRCLIB Lyrics",
+                  "version": "1.0.1",
+                  "description": "Synced lyrics",
+                  "author": "Community",
+                  "category": "lyrics"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val client = MornyeRegistryClient()
+        val parsed = client.parseRegistryJson(sampleRegistry, "Mornye Official Extensions")
+        assertEquals(2, parsed.size)
+        assertEquals(ProviderIds.MORNYE_HIFI, parsed[0].mappedProviderId)
+        assertEquals(ProviderIds.LRCLIB, parsed[1].mappedProviderId)
     }
 }

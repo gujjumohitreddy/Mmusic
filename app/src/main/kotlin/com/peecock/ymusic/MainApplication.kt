@@ -6,15 +6,17 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import android.content.Context
 import com.peecock.ymusic.data.download.MediaDownloadManager
+import com.peecock.ymusic.data.local.ProviderPreferences
 import com.peecock.ymusic.data.local.YMusicDatabase
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
 import com.peecock.ymusic.data.remote.MornyeProvidersClient
+import com.peecock.ymusic.data.remote.MornyeRegistryClient
 import com.peecock.ymusic.data.remote.NewPipeStreamClient
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
@@ -31,12 +33,16 @@ class MainApplication : Application() {
         YMusicDatabase.getInstance(this)
     }
 
+    val providerPreferences: ProviderPreferences by lazy {
+        ProviderPreferences(this)
+    }
+
     val mediaOkHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
             .retryOnConnectionFailure(true)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -55,11 +61,14 @@ class MainApplication : Application() {
     }
 
     val mornyeProvidersClient: MornyeProvidersClient by lazy {
-        val prefs = getSharedPreferences("mornye_ymusic_prefs", Context.MODE_PRIVATE)
         MornyeProvidersClient(
-            customHifiEndpointProvider = { prefs.getString("custom_hifi_endpoint", null) },
-            customQobuzEndpointProvider = { prefs.getString("custom_qobuz_endpoint", null) }
+            customHifiEndpointProvider = { providerPreferences.customHifiEndpoint.value },
+            customQobuzEndpointProvider = { providerPreferences.customQobuzEndpoint.value }
         )
+    }
+
+    val mornyeRegistryClient: MornyeRegistryClient by lazy {
+        MornyeRegistryClient(mediaOkHttpClient)
     }
 
     val repository: MusicRepository by lazy {
@@ -70,7 +79,8 @@ class MainApplication : Application() {
             jioSaavnClient = JioSaavnClient(videoStreamClient),
             videoStreamClient = videoStreamClient,
             newPipeClient = newPipeStreamClient,
-            mornyeProvidersClient = mornyeProvidersClient
+            mornyeProvidersClient = mornyeProvidersClient,
+            enabledProvidersProvider = { providerPreferences.enabledProviderIds.value }
         )
     }
 
@@ -100,12 +110,12 @@ class MainApplication : Application() {
     private fun buildExoPlayer(): ExoPlayer {
         val dataSourceFactory = OkHttpDataSource.Factory(mediaOkHttpClient)
             .setUserAgent(YouTubeMusicClient.ANDROID_VR_USER_AGENT)
-        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+        val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 12_000,
-                /* maxBufferMs = */ 45_000,
-                /* bufferForPlaybackMs = */ 500,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_000
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 50_000,
+                /* bufferForPlaybackMs = */ 750,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_500
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()

@@ -68,7 +68,9 @@ class MainActivity : ComponentActivity() {
                             appContext = app.applicationContext,
                             repository = app.repository,
                             playbackManager = app.playbackManager,
-                            downloadManager = app.downloadManager
+                            downloadManager = app.downloadManager,
+                            providerPreferences = app.providerPreferences,
+                            registryClient = app.mornyeRegistryClient
                         )
                     }
                 }

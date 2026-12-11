@@ -24,10 +24,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Search
@@ -74,6 +76,7 @@ import com.peecock.ymusic.ui.components.DownloadBottomSheet
 import com.peecock.ymusic.ui.components.EqualizerBottomSheet
 import com.peecock.ymusic.ui.components.MiniPlayerBar
 import com.peecock.ymusic.ui.components.TrackOptionsBottomSheet
+import com.peecock.ymusic.ui.screens.ExtensionsScreen
 import com.peecock.ymusic.ui.screens.HomeScreen
 import com.peecock.ymusic.ui.screens.LibraryScreen
 import com.peecock.ymusic.ui.screens.NowPlayingOverlay
@@ -92,6 +95,9 @@ data object SearchRoute
 data object LibraryRoute
 
 @Serializable
+data object ExtensionsRoute
+
+@Serializable
 data object SettingsRoute
 
 private data class TopDestination(
@@ -106,6 +112,7 @@ private val topDestinations = listOf(
     TopDestination(HomeRoute, R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
     TopDestination(SearchRoute, R.string.nav_search, Icons.Rounded.Search, Icons.Outlined.Search, "nav_search"),
     TopDestination(LibraryRoute, R.string.nav_library, Icons.Rounded.LibraryMusic, Icons.Outlined.LibraryMusic, "nav_library"),
+    TopDestination(ExtensionsRoute, R.string.nav_extensions, Icons.Rounded.Extension, Icons.Outlined.Extension, "nav_extensions"),
     TopDestination(SettingsRoute, R.string.nav_settings, Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_settings")
 )
 
@@ -128,6 +135,7 @@ fun YMusicApp(
     val selectedCountries by viewModel.selectedCountries.collectAsStateWithLifecycle()
     val customHifiEndpoint by viewModel.customHifiEndpoint.collectAsStateWithLifecycle()
     val customQobuzEndpoint by viewModel.customQobuzEndpoint.collectAsStateWithLifecycle()
+    val extensionsState by viewModel.extensionsState.collectAsStateWithLifecycle()
     val homeState by viewModel.homeState.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
@@ -402,6 +410,23 @@ fun YMusicApp(
                             )
                         }
 
+                        composable<ExtensionsRoute> {
+                            ExtensionsScreen(
+                                uiState = extensionsState,
+                                customHifiEndpoint = customHifiEndpoint,
+                                customQobuzEndpoint = customQobuzEndpoint,
+                                bottomContentPadding = bottomPad,
+                                onSelectCategory = viewModel::selectExtensionCategory,
+                                onToggleProvider = viewModel::toggleNativeProvider,
+                                onSyncRegistries = viewModel::syncExtensionRegistries,
+                                onCheckHealth = viewModel::checkProvidersHealth,
+                                onAddRepository = viewModel::addExtensionRepository,
+                                onRemoveRepository = viewModel::removeExtensionRepository,
+                                onSaveCustomEndpoints = viewModel::saveCustomProviderEndpoints,
+                                onResetDefaults = viewModel::resetExtensionsToDefaults
+                            )
+                        }
+
                         composable<SettingsRoute> {
                             SettingsScreen(
                                 themeMode = themeMode,
@@ -458,7 +483,6 @@ fun YMusicApp(
                 playbackState = playbackState,
                 progressFlow = viewModel.playbackProgress,
                 exoPlayer = viewModel.playbackManager.exoPlayer,
-                okHttpClient = viewModel.playbackManager.okHttpClient,
                 webPlayerController = viewModel.playbackManager.webPlayerController,
                 isFavorite = currentTrack != null && currentTrack.id in favoriteIds,
                 isDownloaded = currentTrack != null && currentTrack.id in downloadedTrackIds,
@@ -476,7 +500,7 @@ fun YMusicApp(
                 onToggleShuffle = { viewModel.playbackManager.toggleShuffle() },
                 onCycleRepeat = { viewModel.playbackManager.cycleRepeatMode() },
                 onSetPlaybackMode = { viewModel.playbackManager.setPlaybackMode(it) },
-                onVideoCandidateFailed = { viewModel.playbackManager.advanceToNextVideoCandidate() },
+                onSwitchSource = { viewModel.playbackManager.switchPlaybackSource() },
                 onToggleAutoMix = { viewModel.playbackManager.toggleAutoMix() },
                 onOpenEqualizer = { showEqualizerSheet = true },
                 onToggleFavorite = viewModel::toggleFavorite,

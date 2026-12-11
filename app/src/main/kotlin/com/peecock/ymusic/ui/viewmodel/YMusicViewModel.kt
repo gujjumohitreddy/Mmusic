@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.peecock.ymusic.data.download.MediaDownloadManager
+import com.peecock.ymusic.data.local.ProviderPreferences
 import com.peecock.ymusic.data.model.ActiveDownloadTask
 import com.peecock.ymusic.data.model.AudioDownloadFormat
 import com.peecock.ymusic.data.model.AudioQuality
@@ -11,15 +12,19 @@ import com.peecock.ymusic.data.model.ContentCountries
 import com.peecock.ymusic.data.model.ContentCountry
 import com.peecock.ymusic.data.model.DownloadedMedia
 import com.peecock.ymusic.data.model.EqualizerPreset
+import com.peecock.ymusic.data.model.ExtensionCategory
+import com.peecock.ymusic.data.model.ExtensionsUiState
 import com.peecock.ymusic.data.model.MoodCategories
 import com.peecock.ymusic.data.model.MoodCategory
 import com.peecock.ymusic.data.model.MusicSection
 import com.peecock.ymusic.data.model.PlaybackMode
 import com.peecock.ymusic.data.model.PlaylistSummary
+import com.peecock.ymusic.data.model.ProviderHealthStatus
 import com.peecock.ymusic.data.model.SearchFilter
 import com.peecock.ymusic.data.model.ThemeMode
 import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.data.model.VideoDownloadQuality
+import com.peecock.ymusic.data.remote.MornyeRegistryClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import com.peecock.ymusic.data.repository.MusicRepository
 import com.peecock.ymusic.player.EqualizerUiState
@@ -61,7 +66,9 @@ class YMusicViewModel(
     private val appContext: Context,
     private val repository: MusicRepository,
     val playbackManager: PlaybackManager,
-    private val downloadManager: MediaDownloadManager
+    private val downloadManager: MediaDownloadManager,
+    private val providerPreferences: ProviderPreferences = ProviderPreferences(appContext),
+    private val registryClient: MornyeRegistryClient = MornyeRegistryClient()
 ) : ViewModel() {
 
     private val prefs by lazy {
@@ -74,15 +81,21 @@ class YMusicViewModel(
     private val _selectedCountries = MutableStateFlow(loadSavedCountries())
     val selectedCountries: StateFlow<List<ContentCountry>> = _selectedCountries.asStateFlow()
 
-    private val _customHifiEndpoint = MutableStateFlow(
-        runCatching { prefs.getString("custom_hifi_endpoint", "") }.getOrNull().orEmpty()
-    )
-    val customHifiEndpoint: StateFlow<String> = _customHifiEndpoint.asStateFlow()
+    val customHifiEndpoint: StateFlow<String> = providerPreferences.customHifiEndpoint
+    val customQobuzEndpoint: StateFlow<String> = providerPreferences.customQobuzEndpoint
 
-    private val _customQobuzEndpoint = MutableStateFlow(
-        runCatching { prefs.getString("custom_qobuz_endpoint", "") }.getOrNull().orEmpty()
+    private var latestProviderHealth: Map<String, MornyeRegistryClient.HealthCheckResult> = emptyMap()
+
+    private val _extensionsState = MutableStateFlow(
+        ExtensionsUiState(
+            repositories = providerPreferences.repositories.value,
+            providers = MornyeRegistryClient.buildNativeProvidersList(
+                enabledIds = providerPreferences.enabledProviderIds.value
+            ),
+            catalogItems = MornyeRegistryClient.builtInCatalogItems
+        )
     )
-    val customQobuzEndpoint: StateFlow<String> = _customQobuzEndpoint.asStateFlow()
+    val extensionsState: StateFlow<ExtensionsUiState> = _extensionsState.asStateFlow()
 
     private val _homeState = MutableStateFlow(HomeUiState())
     val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
@@ -206,17 +219,119 @@ class YMusicViewModel(
     }
 
     fun saveCustomProviderEndpoints(hifiUrl: String, qobuzUrl: String) {
-        val cleanHifi = hifiUrl.trim()
-        val cleanQobuz = qobuzUrl.trim()
-        _customHifiEndpoint.value = cleanHifi
-        _customQobuzEndpoint.value = cleanQobuz
-        runCatching {
-            prefs.edit()
-                .putString("custom_hifi_endpoint", cleanHifi)
-                .putString("custom_qobuz_endpoint", cleanQobuz)
-                .apply()
-        }
+        providerPreferences.saveCustomEndpoints(hifiUrl, qobuzUrl)
+        repository.clearAllStreamCaches()
         showMessage("Media provider endpoints saved")
+    }
+
+    fun selectExtensionCategory(category: ExtensionCategory) {
+        _extensionsState.update { it.copy(selectedCategory = category) }
+    }
+
+    fun toggleNativeProvider(providerId: String, enabled: Boolean) {
+        providerPreferences.setProviderEnabled(providerId, enabled)
+        repository.clearAllStreamCaches()
+        refreshExtensionsProvidersSnapshot()
+    }
+
+    fun syncExtensionRegistries() {
+        viewModelScope.launch {
+            _extensionsState.update { it.copy(isSyncingRegistry = true) }
+            val result = runCatching {
+                registryClient.syncRepositories(providerPreferences.repositories.value)
+            }.getOrNull()
+            if (result != null) {
+                _extensionsState.update {
+                    it.copy(
+                        catalogItems = result.items,
+                        isSyncingRegistry = false,
+                        lastSyncedAtMs = System.currentTimeMillis(),
+                        syncStatusMessage = result.statusMessage
+                    )
+                }
+            } else {
+                _extensionsState.update {
+                    it.copy(
+                        isSyncingRegistry = false,
+                        syncStatusMessage = "Using built-in Mornye extension catalog"
+                    )
+                }
+            }
+        }
+    }
+
+    fun checkProvidersHealth() {
+        viewModelScope.launch {
+            _extensionsState.update { state ->
+                state.copy(
+                    isCheckingHealth = true,
+                    providers = state.providers.map {
+                        it.copy(healthStatus = ProviderHealthStatus.CHECKING, latencyMs = null)
+                    }
+                )
+            }
+            val results = runCatching {
+                registryClient.checkAllProvidersHealth(providerPreferences.customHifiEndpoint.value)
+            }.getOrDefault(emptyMap())
+            latestProviderHealth = results
+            val onlineCount = results.values.count { it.status == ProviderHealthStatus.ONLINE }
+            _extensionsState.update {
+                it.copy(
+                    isCheckingHealth = false,
+                    providers = MornyeRegistryClient.buildNativeProvidersList(
+                        enabledIds = providerPreferences.enabledProviderIds.value,
+                        healthMap = latestProviderHealth
+                    ),
+                    syncStatusMessage = "$onlineCount/${results.size} native engines reachable"
+                )
+            }
+        }
+    }
+
+    fun addExtensionRepository(url: String, name: String) {
+        val added = providerPreferences.addRepository(url, name.ifBlank { null })
+        if (added == null) {
+            showMessage("Enter a valid https:// GitHub or registry.json URL")
+            return
+        }
+        _extensionsState.update { it.copy(repositories = providerPreferences.repositories.value) }
+        showMessage("Added repository \"${added.name}\"")
+        syncExtensionRegistries()
+    }
+
+    fun removeExtensionRepository(repoId: String) {
+        providerPreferences.removeRepository(repoId)
+        _extensionsState.update { it.copy(repositories = providerPreferences.repositories.value) }
+        showMessage("Repository removed")
+    }
+
+    fun resetExtensionsToDefaults() {
+        providerPreferences.resetToDefaults()
+        latestProviderHealth = emptyMap()
+        repository.clearAllStreamCaches()
+        _extensionsState.update {
+            ExtensionsUiState(
+                repositories = providerPreferences.repositories.value,
+                providers = MornyeRegistryClient.buildNativeProvidersList(
+                    enabledIds = providerPreferences.enabledProviderIds.value
+                ),
+                catalogItems = MornyeRegistryClient.builtInCatalogItems,
+                syncStatusMessage = "Reset to default Mornye configuration"
+            )
+        }
+        showMessage("Extensions reset to defaults")
+    }
+
+    private fun refreshExtensionsProvidersSnapshot() {
+        _extensionsState.update {
+            it.copy(
+                repositories = providerPreferences.repositories.value,
+                providers = MornyeRegistryClient.buildNativeProvidersList(
+                    enabledIds = providerPreferences.enabledProviderIds.value,
+                    healthMap = latestProviderHealth
+                )
+            )
+        }
     }
 
     fun selectMood(mood: MoodCategory) {
