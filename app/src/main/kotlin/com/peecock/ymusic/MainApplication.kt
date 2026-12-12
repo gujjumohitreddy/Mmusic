@@ -17,16 +17,19 @@ import coil.memory.MemoryCache
 import com.peecock.ymusic.data.download.MediaDownloadManager
 import com.peecock.ymusic.data.local.ProviderPreferences
 import com.peecock.ymusic.data.local.YMusicDatabase
+import com.peecock.ymusic.data.remote.GitHubMediaClients
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
 import com.peecock.ymusic.data.remote.MornyeProvidersClient
 import com.peecock.ymusic.data.remote.MornyeRegistryClient
 import com.peecock.ymusic.data.remote.NewPipeStreamClient
+import com.peecock.ymusic.data.remote.OpenYouTubeClients
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import com.peecock.ymusic.data.repository.MusicRepository
 import com.peecock.ymusic.player.EqualizerEngine
 import com.peecock.ymusic.player.PlaybackManager
+import com.peecock.ymusic.player.YouTubeWebPlayerController
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.File
@@ -48,7 +51,7 @@ class MainApplication : Application(), ImageLoaderFactory {
                     .maxSizeBytes(80L * 1024L * 1024L)
                     .build()
             }
-            .allowHardware(true)
+            .allowHardware(!YouTubeWebPlayerController.isSoftwareEmulator())
             .respectCacheHeaders(false)
             .crossfade(false)
             .build()
@@ -85,6 +88,14 @@ class MainApplication : Application(), ImageLoaderFactory {
         NewPipeStreamClient(mediaOkHttpClient)
     }
 
+    val openYouTubeClients: OpenYouTubeClients by lazy {
+        OpenYouTubeClients(mediaOkHttpClient)
+    }
+
+    val gitHubMediaClients: GitHubMediaClients by lazy {
+        GitHubMediaClients(mediaOkHttpClient)
+    }
+
     val mornyeProvidersClient: MornyeProvidersClient by lazy {
         MornyeProvidersClient(
             customHifiEndpointProvider = { providerPreferences.customHifiEndpoint.value },
@@ -104,6 +115,8 @@ class MainApplication : Application(), ImageLoaderFactory {
             jioSaavnClient = JioSaavnClient(videoStreamClient),
             videoStreamClient = videoStreamClient,
             newPipeClient = newPipeStreamClient,
+            openYouTubeClients = openYouTubeClients,
+            gitHubMediaClients = gitHubMediaClients,
             mornyeProvidersClient = mornyeProvidersClient,
             enabledProvidersProvider = { providerPreferences.enabledProviderIds.value }
         )
@@ -137,11 +150,12 @@ class MainApplication : Application(), ImageLoaderFactory {
             .setUserAgent(YouTubeMusicClient.ANDROID_VR_USER_AGENT)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 50_000,
-                /* bufferForPlaybackMs = */ 750,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_500
+                /* minBufferMs = */ 20_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 1_200,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_500
             )
+            .setBackBuffer(10_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val audioAttributes = AudioAttributes.Builder()

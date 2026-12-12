@@ -162,7 +162,6 @@ fun NowPlayingOverlay(
     onRemoveQueueIndex: (Int) -> Unit
 ) {
     val track = playbackState.currentTrack ?: return
-    val playbackProgress by progressFlow.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
 
@@ -184,7 +183,6 @@ fun NowPlayingOverlay(
     var seekFeedbackLabel by remember { mutableStateOf<String?>(null) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var isDraggingSlider by remember { mutableStateOf(false) }
-    var sliderDragPos by remember { mutableFloatStateOf(0f) }
 
     fun exitFullscreenVideo() {
         isFullscreenRequested = false
@@ -244,14 +242,6 @@ fun NowPlayingOverlay(
         ),
         label = "artwork_scale"
     )
-
-    val effectiveDurationMs = playbackProgress.durationMs.takeIf { it > 0L } ?: playbackState.durationMs
-    val duration = effectiveDurationMs.coerceAtLeast(1L)
-    val sliderValue = if (isDraggingSlider) {
-        sliderDragPos
-    } else {
-        (playbackProgress.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isLandscape = maxWidth > maxHeight
@@ -520,60 +510,18 @@ fun NowPlayingOverlay(
                             }
                         }
 
-                        // Bottom Seekbar + Timestamps + Exit Fullscreen
-                        Column(
+                        // Bottom Seekbar + Timestamps + Exit Fullscreen (isolated progress scope)
+                        FullscreenSeekBarSection(
+                            progressFlow = progressFlow,
+                            fallbackDurationMs = playbackState.durationMs,
+                            durationText = track.durationText,
+                            onDraggingChanged = { isDraggingSlider = it },
+                            onSeekTo = onSeekTo,
+                            onExitFullscreen = ::exitFullscreenVideo,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .align(Alignment.BottomCenter)
-                        ) {
-                            Slider(
-                                value = sliderValue,
-                                onValueChange = {
-                                    isDraggingSlider = true
-                                    sliderDragPos = it
-                                },
-                                onValueChangeFinished = {
-                                    isDraggingSlider = false
-                                    onSeekTo((sliderDragPos * duration).toLong())
-                                },
-                                colors = SliderDefaults.colors(
-                                    thumbColor = MaterialTheme.colorScheme.primary,
-                                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.35f)
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                val displayedPos = if (isDraggingSlider) {
-                                    (sliderDragPos * duration).toLong()
-                                } else {
-                                    playbackProgress.positionMs
-                                }
-                                Text(
-                                    text = "${formatTimeMs(displayedPos)} / ${
-                                        if (effectiveDurationMs > 0L) formatTimeMs(effectiveDurationMs)
-                                        else track.durationText ?: "--:--"
-                                    }",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White
-                                )
-                                IconButton(
-                                    onClick = ::exitFullscreenVideo,
-                                    modifier = Modifier.testTag("fullscreen_exit_bottom")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.FullscreenExit,
-                                        contentDescription = stringResource(R.string.cd_exit_fullscreen),
-                                        tint = Color.White,
-                                        modifier = Modifier.size(24.dp)
-                                    )
-                                }
-                            }
-                        }
+                        )
                     }
                 }
             }
@@ -905,7 +853,7 @@ fun NowPlayingOverlay(
                         LyricsPanel(
                             track = track,
                             playbackState = playbackState,
-                            positionMs = playbackProgress.positionMs,
+                            progressFlow = progressFlow,
                             onSeekTo = onSeekTo,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1019,113 +967,14 @@ fun NowPlayingOverlay(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Seek Bar
-            Slider(
-                value = sliderValue,
-                onValueChange = {
-                    isDraggingSlider = true
-                    sliderDragPos = it
-                },
-                onValueChangeFinished = {
-                    isDraggingSlider = false
-                    onSeekTo((sliderDragPos * duration).toLong())
-                },
-                colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("now_playing_slider")
+            // Isolated Seek Bar + Timestamps so VideoPlayerSurface never recomposes on progress ticks
+            NowPlayingSeekSection(
+                progressFlow = progressFlow,
+                fallbackDurationMs = playbackState.durationMs,
+                durationText = track.durationText,
+                onSeekTo = onSeekTo,
+                onSeekBy = onSeekBy
             )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                val displayedPos = if (isDraggingSlider) {
-                    (sliderDragPos * duration).toLong()
-                } else {
-                    playbackProgress.positionMs
-                }
-                Text(
-                    text = formatTimeMs(displayedPos),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                // Dedicated Rewind 10s & Forward 10s Seek Buttons
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { onSeekBy(-10_000L) }
-                            .testTag("now_playing_rewind_10")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Replay10,
-                                contentDescription = stringResource(R.string.cd_rewind_10),
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Text(
-                                text = "-10s",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { onSeekBy(10_000L) }
-                            .testTag("now_playing_forward_10")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "+10s",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Icon(
-                                imageVector = Icons.Rounded.Forward10,
-                                contentDescription = stringResource(R.string.cd_forward_10),
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-
-                Text(
-                    text = if (effectiveDurationMs > 0L) {
-                        formatTimeMs(effectiveDurationMs)
-                    } else {
-                        track.durationText ?: "--:--"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -1485,13 +1334,217 @@ private fun StagePillTab(
 }
 
 @Composable
+private fun FullscreenSeekBarSection(
+    progressFlow: StateFlow<PlaybackProgress>,
+    fallbackDurationMs: Long,
+    durationText: String?,
+    onDraggingChanged: (Boolean) -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onExitFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val playbackProgress by progressFlow.collectAsStateWithLifecycle()
+    var isDragging by remember { mutableStateOf(false) }
+    var dragPos by remember { mutableFloatStateOf(0f) }
+
+    val effectiveDurationMs = playbackProgress.durationMs.takeIf { it > 0L } ?: fallbackDurationMs
+    val duration = effectiveDurationMs.coerceAtLeast(1L)
+    val sliderValue = if (isDragging) {
+        dragPos
+    } else {
+        (playbackProgress.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+    }
+
+    Column(modifier = modifier) {
+        Slider(
+            value = sliderValue,
+            onValueChange = {
+                isDragging = true
+                dragPos = it
+                onDraggingChanged(true)
+            },
+            onValueChangeFinished = {
+                isDragging = false
+                onDraggingChanged(false)
+                onSeekTo((dragPos * duration).toLong())
+            },
+            colors = SliderDefaults.colors(
+                thumbColor = MaterialTheme.colorScheme.primary,
+                activeTrackColor = MaterialTheme.colorScheme.primary,
+                inactiveTrackColor = Color.White.copy(alpha = 0.35f)
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            val displayedPos = if (isDragging) {
+                (dragPos * duration).toLong()
+            } else {
+                playbackProgress.positionMs
+            }
+            Text(
+                text = "${formatTimeMs(displayedPos)} / ${
+                    if (effectiveDurationMs > 0L) formatTimeMs(effectiveDurationMs)
+                    else durationText ?: "--:--"
+                }",
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White
+            )
+            IconButton(
+                onClick = onExitFullscreen,
+                modifier = Modifier.testTag("fullscreen_exit_bottom")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FullscreenExit,
+                    contentDescription = stringResource(R.string.cd_exit_fullscreen),
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NowPlayingSeekSection(
+    progressFlow: StateFlow<PlaybackProgress>,
+    fallbackDurationMs: Long,
+    durationText: String?,
+    onSeekTo: (Long) -> Unit,
+    onSeekBy: (Long) -> Unit
+) {
+    val playbackProgress by progressFlow.collectAsStateWithLifecycle()
+    var isDragging by remember { mutableStateOf(false) }
+    var dragPos by remember { mutableFloatStateOf(0f) }
+
+    val effectiveDurationMs = playbackProgress.durationMs.takeIf { it > 0L } ?: fallbackDurationMs
+    val duration = effectiveDurationMs.coerceAtLeast(1L)
+    val sliderValue = if (isDragging) {
+        dragPos
+    } else {
+        (playbackProgress.positionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+    }
+
+    Slider(
+        value = sliderValue,
+        onValueChange = {
+            isDragging = true
+            dragPos = it
+        },
+        onValueChangeFinished = {
+            isDragging = false
+            onSeekTo((dragPos * duration).toLong())
+        },
+        colors = SliderDefaults.colors(
+            thumbColor = MaterialTheme.colorScheme.primary,
+            activeTrackColor = MaterialTheme.colorScheme.primary,
+            inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("now_playing_slider")
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        val displayedPos = if (isDragging) {
+            (dragPos * duration).toLong()
+        } else {
+            playbackProgress.positionMs
+        }
+        Text(
+            text = formatTimeMs(displayedPos),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { onSeekBy(-10_000L) }
+                    .testTag("now_playing_rewind_10")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Replay10,
+                        contentDescription = stringResource(R.string.cd_rewind_10),
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = "-10s",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { onSeekBy(10_000L) }
+                    .testTag("now_playing_forward_10")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "+10s",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Forward10,
+                        contentDescription = stringResource(R.string.cd_forward_10),
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = if (effectiveDurationMs > 0L) {
+                formatTimeMs(effectiveDurationMs)
+            } else {
+                durationText ?: "--:--"
+            },
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
 private fun LyricsPanel(
     track: Track,
     playbackState: PlaybackUiState,
-    positionMs: Long,
+    progressFlow: StateFlow<PlaybackProgress>,
     onSeekTo: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val playbackProgress by progressFlow.collectAsStateWithLifecycle()
+    val positionMs = playbackProgress.positionMs
     val context = LocalContext.current
     val lyrics = playbackState.lyrics
     val listState = rememberLazyListState()

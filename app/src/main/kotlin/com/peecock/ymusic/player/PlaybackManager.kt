@@ -44,13 +44,16 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+import androidx.compose.runtime.Immutable
 import java.io.File
 
+@Immutable
 data class PlaybackProgress(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L
 )
 
+@Immutable
 data class PlaybackUiState(
     val currentTrack: Track? = null,
     val queue: List<Track> = emptyList(),
@@ -122,6 +125,7 @@ class PlaybackManager(
 
     private var activeStream: ResolvedMediaStream? = null
     private val failedClientsForTrack = mutableSetOf<String>()
+    private val recentRebufferTimestampsMs = ArrayDeque<Long>()
     private var usedDirectWatchForTrack = false
     private var autoMixTriggeredForTrackId: String? = null
     private var prefetchedForTrackId: String? = null
@@ -129,7 +133,9 @@ class PlaybackManager(
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (_state.value.usingWebEngine) return
-            _state.update { it.copy(isPlaying = isPlaying) }
+            if (_state.value.isPlaying != isPlaying) {
+                _state.update { it.copy(isPlaying = isPlaying) }
+            }
             if (isPlaying) {
                 equalizerEngine.attachToAudioSession(exoPlayer.audioSessionId)
                 startProgressTicker()
@@ -145,8 +151,14 @@ class PlaybackManager(
                 ?: 0L
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
-                    _state.update { it.copy(isBuffering = true, durationMs = duration) }
+                    if (!_state.value.isBuffering || _state.value.durationMs != duration) {
+                        _state.update { it.copy(isBuffering = true, durationMs = duration) }
+                    }
                     _progress.update { it.copy(durationMs = duration) }
+                    if (recordRebufferAndCheckStutterLoop()) {
+                        failoverCurrentExoSource()
+                        return
+                    }
                     scheduleExoBufferingWatchdog()
                 }
                 Player.STATE_READY -> {
@@ -166,6 +178,7 @@ class PlaybackManager(
                 }
                 Player.STATE_ENDED -> {
                     cancelExoBufferingWatchdog()
+                    recentRebufferTimestampsMs.clear()
                     _state.update { it.copy(isPlaying = false, isBuffering = false) }
                     handleTrackEnded()
                 }
@@ -183,8 +196,30 @@ class PlaybackManager(
         }
     }
 
+    /**
+     * Detects rapid micro-buffering pause/play stutter loops (e.g., throttled CDN or dual-stream
+     * desync hitting STATE_BUFFERING 4+ times within 15 seconds while playing) and cleanly hops
+     * to the next verified client instead of oscillating indefinitely.
+     */
+    private fun recordRebufferAndCheckStutterLoop(): Boolean {
+        val currentPos = exoPlayer.currentPosition
+        if (!exoPlayer.playWhenReady || currentPos < 1_500L) return false
+        val now = System.currentTimeMillis()
+        recentRebufferTimestampsMs.addLast(now)
+        while (recentRebufferTimestampsMs.isNotEmpty() && now - recentRebufferTimestampsMs.first() > 15_000L) {
+            recentRebufferTimestampsMs.removeFirst()
+        }
+        return if (recentRebufferTimestampsMs.size >= 4) {
+            recentRebufferTimestampsMs.clear()
+            true
+        } else {
+            false
+        }
+    }
+
     private fun failoverCurrentExoSource() {
         val track = _state.value.currentTrack ?: return
+        recentRebufferTimestampsMs.clear()
         val currentSource = activeStream?.sourceClient
         if (currentSource != null) {
             failedClientsForTrack.add(currentSource)
@@ -200,15 +235,36 @@ class PlaybackManager(
             )
             return
         }
-        startWebEnginePlayback(
-            track = track,
-            resumePositionMs = resumePos,
-            fadeIn = false
-        )
+        handleAllNativeSourcesFailed()
+    }
+
+    private fun handleAllNativeSourcesFailed() {
+        stopProgressTicker()
+        cancelExoBufferingWatchdog()
+        webPlayerController.stopAndMute()
+        runCatching {
+            exoPlayer.playWhenReady = false
+            exoPlayer.stop()
+        }
+        activeStream = null
+        _state.update {
+            it.copy(
+                usingWebEngine = false,
+                isPlaying = false,
+                isBuffering = false,
+                isResolvingStream = false,
+                isResolvingVideo = false,
+                activeSourceLabel = null,
+                videoResolutionLabel = null,
+                hasVideoStream = false,
+                hasFullVideoStream = false,
+                errorMessage = "All native sources timed out or blocked this stream. Tap Switch Source or Retry."
+            )
+        }
     }
 
     /**
-     * Gentle stall detector: waits 11 seconds and ONLY fails over if BOTH playback position AND
+     * Gentle stall detector: waits 7.5 seconds and ONLY fails over if BOTH playback position AND
      * bufferedPosition failed to advance. Healthy buffering on slower networks is never interrupted.
      */
     private fun scheduleExoBufferingWatchdog() {
@@ -217,7 +273,7 @@ class PlaybackManager(
         val startPos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val startBuffered = exoPlayer.bufferedPosition.coerceAtLeast(0L)
         bufferingWatchdogJob = scope.launch {
-            delay(11_000L)
+            delay(7_500L)
             val ui = _state.value
             if (!ui.usingWebEngine &&
                 ui.currentTrack?.id == trackId &&
@@ -812,6 +868,7 @@ class PlaybackManager(
             exoPlayer.stop()
         }
 
+        recentRebufferTimestampsMs.clear()
         if (resetFailures) {
             failedClientsForTrack.clear()
             usedDirectWatchForTrack = false
@@ -898,11 +955,9 @@ class PlaybackManager(
                     fadeIn = fadeIn
                 )
             }.onFailure {
-                startWebEnginePlayback(
-                    track = track,
-                    resumePositionMs = resumePositionMs,
-                    fadeIn = fadeIn
-                )
+                // Never auto-launch YouTube WebView by default; surface a clean native error
+                // with Retry / Switch Source so playback never hangs endlessly on a web loader.
+                handleAllNativeSourcesFailed()
             }
         }
     }
@@ -991,14 +1046,15 @@ class PlaybackManager(
             return builder.build()
         }
 
-        val quality = _state.value.audioQuality
         val mediaSource = when (mode) {
             PlaybackMode.VIDEO -> {
+                // Strongly prefer single-socket adaptive HLS or hardware-decoded Muxed MP4 over
+                // dual-socket MergingMediaSource to eliminate A/V buffer-desync pause/play stutter.
                 when {
                     !stream.hlsManifestUrl.isNullOrBlank() -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.hlsManifestUrl))
                     }
-                    quality != AudioQuality.HIGH && !stream.muxedVideoUrl.isNullOrBlank() -> {
+                    !stream.muxedVideoUrl.isNullOrBlank() -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.muxedVideoUrl))
                     }
                     !stream.videoUrl.isNullOrBlank() && stream.audioUrl != stream.videoUrl -> {
@@ -1010,9 +1066,6 @@ class PlaybackManager(
                             mediaSourceFactory.createMediaSource(videoItem),
                             mediaSourceFactory.createMediaSource(audioItem)
                         )
-                    }
-                    !stream.muxedVideoUrl.isNullOrBlank() -> {
-                        mediaSourceFactory.createMediaSource(buildItem(track.id, stream.muxedVideoUrl))
                     }
                     else -> {
                         mediaSourceFactory.createMediaSource(buildItem(track.id, stream.audioUrl))
@@ -1126,6 +1179,10 @@ class PlaybackManager(
 
     private fun formatSourceLabel(sourceClient: String): String = when (sourceClient.uppercase()) {
         "NEWPIPE_YT" -> "NewPipe • YouTube"
+        "LIBRETUBE_PIPED", "PIPED" -> "LibreTube • Piped"
+        "INVIDIOUS_YT", "INVIDIOUS" -> "Invidious HD"
+        "COBALT_YT" -> "Cobalt HD"
+        "HYPERPIPE" -> "Hyperpipe Music"
         "JIOSAAVN" -> "JioSaavn"
         "MORNYE_HIFI" -> "Mornye HiFi"
         "MORNYE_QOBUZ" -> "Mornye Qobuz"
@@ -1133,11 +1190,10 @@ class PlaybackManager(
         "NEWPIPE_BC" -> "Bandcamp"
         "DAILYMOTION" -> "Dailymotion HD"
         "PEERTUBE" -> "PeerTube"
+        "ODYSEE_LBRY" -> "Odysee HD"
         "VIMEO" -> "Vimeo HD"
         "AUDIUS" -> "Audius"
         "ARCHIVE_ORG" -> "Archive.org"
-        "INVIDIOUS" -> "Invidious"
-        "PIPED" -> "Piped"
         "LOCAL_DOWNLOAD" -> "Offline File"
         else -> "InnerTube"
     }

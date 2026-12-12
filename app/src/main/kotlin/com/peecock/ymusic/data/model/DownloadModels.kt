@@ -1,5 +1,7 @@
 package com.peecock.ymusic.data.model
 
+import androidx.compose.runtime.Immutable
+
 enum class DownloadMediaType(val label: String) {
     AUDIO("Audio"),
     VIDEO("Video")
@@ -101,6 +103,7 @@ enum class VideoDownloadQuality(
     )
 }
 
+@Immutable
 data class DownloadedMedia(
     val id: String,
     val trackId: String,
@@ -129,6 +132,7 @@ data class DownloadedMedia(
     )
 }
 
+@Immutable
 data class ActiveDownloadTask(
     val key: String,
     val track: Track,

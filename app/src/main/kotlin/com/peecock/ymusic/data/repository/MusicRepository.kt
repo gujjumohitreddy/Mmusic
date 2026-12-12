@@ -20,10 +20,12 @@ import com.peecock.ymusic.data.model.ResolvedMediaStream
 import com.peecock.ymusic.data.model.SearchFilter
 import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.data.remote.AlternativeSourcesClient
+import com.peecock.ymusic.data.remote.GitHubMediaClients
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
 import com.peecock.ymusic.data.remote.MornyeProvidersClient
 import com.peecock.ymusic.data.remote.NewPipeStreamClient
+import com.peecock.ymusic.data.remote.OpenYouTubeClients
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import kotlinx.coroutines.async
@@ -46,6 +48,8 @@ class MusicRepository(
     private val videoStreamClient: VideoStreamClient = VideoStreamClient(),
     private val alternativeSourcesClient: AlternativeSourcesClient = AlternativeSourcesClient(),
     private val newPipeClient: NewPipeStreamClient = NewPipeStreamClient(),
+    private val openYouTubeClients: OpenYouTubeClients = OpenYouTubeClients(),
+    private val gitHubMediaClients: GitHubMediaClients = GitHubMediaClients(),
     private val mornyeProvidersClient: MornyeProvidersClient = MornyeProvidersClient(),
     private val enabledProvidersProvider: () -> Set<String> = { ProviderIds.defaultEnabledIds }
 ) {
@@ -242,9 +246,21 @@ class MusicRepository(
 
         val ytTracks = ytDeferred.await()
         val npTracks = npDeferred.await()
-        val combined = (npTracks + ytTracks)
+        var combined = (npTracks + ytTracks)
             .map { if (filter == SearchFilter.VIDEOS) it.copy(isVideo = true) else it }
             .distinctBy { it.id }
+
+        // If primary engines returned sparse results (< 5), supplement via LibreTube/Piped search
+        if (combined.size < 5) {
+            val pipedTracks = runCatching {
+                withTimeoutOrNull(3_800L) {
+                    openYouTubeClients.searchViaLibreTubePiped(trimmed, filter, maxResults = 20)
+                }
+            }.getOrNull().orEmpty()
+            if (pipedTracks.isNotEmpty()) {
+                combined = (combined + pipedTracks).distinctBy { it.id }
+            }
+        }
 
         if (combined.isEmpty()) {
             emptyList()
@@ -258,6 +274,206 @@ class MusicRepository(
 
     suspend fun fetchRelatedTracks(videoId: String): List<Track> =
         youtubeClient.fetchRelatedTracks(videoId)
+
+    /**
+     * Fetches related songs for a seed track (e.g., top search result) using YouTube Music Radio,
+     * with a clean artist/style fallback via NewPipeExtractor if radio returns sparse results.
+     */
+    suspend fun fetchRelatedTracksForSearch(
+        seedTrack: Track,
+        excludeIds: Set<String>
+    ): List<Track> {
+        val radioTracks = runCatching {
+            withTimeoutOrNull(3_800L) { youtubeClient.fetchRelatedTracks(seedTrack.id) }
+        }.getOrNull().orEmpty()
+            .filter { it.id !in excludeIds && it.id != seedTrack.id }
+            .distinctBy { it.id }
+
+        if (radioTracks.size >= 6) {
+            return radioTracks.take(14)
+        }
+
+        val cleanArtist = JioSaavnClient.cleanArtistName(seedTrack.artist)
+        val fallbackQuery = if (cleanArtist.isNotBlank() && !JioSaavnClient.isGenericLabel(cleanArtist)) {
+            "$cleanArtist hit songs"
+        } else {
+            "${JioSaavnClient.cleanTrackTitle(seedTrack.title)} similar songs"
+        }
+
+        val supplemented = runCatching {
+            withTimeoutOrNull(3_500L) {
+                newPipeClient.searchYouTube(fallbackQuery, SearchFilter.SONGS, maxResults = 16)
+            }
+        }.getOrNull().orEmpty()
+            .filter { it.id !in excludeIds && it.id != seedTrack.id }
+
+        return (radioTracks + supplemented).distinctBy { it.id }.take(14)
+    }
+
+    /**
+     * Strictly resolves the EXACT song for offline downloads.
+     * Phase 1 ALWAYS targets exact `track.id` YouTube sources (NewPipe YouTube + InnerTube/Mirrors)
+     * so the downloaded file is 100% guaranteed to be the exact song tapped by the user.
+     * Only if all exact-ID engines fail does it fall back to strictly verified external matches.
+     */
+    suspend fun resolveExactDownloadStream(
+        track: Track,
+        quality: AudioQuality,
+        preferFullVideo: Boolean,
+        maxVideoHeight: Int? = null
+    ): Result<ResolvedMediaStream> {
+        // Check if we already have an exact-ID cached stream
+        val cacheKey = "${track.id}_${preferFullVideo}_${quality.name}_${maxVideoHeight ?: 0}"
+        val cached = resolvedStreamCache[cacheKey]
+        if (cached != null && System.currentTimeMillis() < cached.expiresAtMs) {
+            val isExactIdSource = cached.stream.sourceClient in EXACT_ID_SOURCES
+            if (isExactIdSource && (!preferFullVideo || cached.stream.hasFullVideo)) {
+                return Result.success(cached.stream)
+            }
+        }
+
+        // Phase 1: Exact videoId sources ONLY (100% guaranteed exact song!)
+        // Wave 1A: NewPipe + LibreTube (Piped) + Cobalt + InnerTube
+        val exactTasksWave1 = listOf<Pair<Int, suspend () -> ResolvedMediaStream?>>(
+            1 to {
+                newPipeClient.resolveYouTubeStream(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = preferFullVideo
+                )?.takeIf { !preferFullVideo || it.hasFullVideo }
+            },
+            1 to {
+                openYouTubeClients.resolveViaLibreTubePiped(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = preferFullVideo
+                )?.takeIf { !preferFullVideo || it.hasFullVideo }
+            },
+            1 to {
+                gitHubMediaClients.resolveViaCobalt(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = preferFullVideo
+                )?.takeIf { !preferFullVideo || it.hasFullVideo }
+            },
+            1 to {
+                youtubeClient.resolveMediaStream(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = preferFullVideo
+                ).getOrNull()?.takeIf { !preferFullVideo || it.hasFullVideo }
+            }
+        )
+        raceTier(exactTasksWave1, timeoutMs = 5_500L)?.let { exactStream ->
+            resolvedStreamCache[cacheKey] = CachedResolvedStream(
+                stream = exactStream,
+                expiresAtMs = System.currentTimeMillis() + 20L * 60L * 1000L
+            )
+            return Result.success(exactStream)
+        }
+
+        // Wave 1B: Invidious proxy + Hyperpipe exact-ID fallback
+        val exactTasksWave2 = buildList<Pair<Int, suspend () -> ResolvedMediaStream?>> {
+            add(1 to {
+                openYouTubeClients.resolveViaInvidiousClient(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = preferFullVideo
+                )?.takeIf { !preferFullVideo || it.hasFullVideo }
+            })
+            if (!preferFullVideo) {
+                add(1 to {
+                    gitHubMediaClients.resolveViaHyperpipeAudio(
+                        videoId = track.id,
+                        quality = quality
+                    )
+                })
+            }
+        }
+        raceTier(exactTasksWave2, timeoutMs = 4_500L)?.let { exactStream ->
+            resolvedStreamCache[cacheKey] = CachedResolvedStream(
+                stream = exactStream,
+                expiresAtMs = System.currentTimeMillis() + 20L * 60L * 1000L
+            )
+            return Result.success(exactStream)
+        }
+
+        // Phase 2: Only if exact-ID extraction failed on this network, try strictly-verified external matches
+        if (preferFullVideo) {
+            val fallbackVideo = listOf<Pair<Int, suspend () -> ResolvedMediaStream?>>(
+                1 to {
+                    videoStreamClient.resolveFullLengthVideoStream(
+                        title = track.title,
+                        artist = track.artist,
+                        expectedDurationMs = track.durationMs
+                    )?.takeIf { it.hasFullVideo }
+                },
+                2 to {
+                    alternativeSourcesClient.resolvePeerTubeStream(
+                        title = track.title,
+                        artist = track.artist,
+                        expectedDurationMs = track.durationMs,
+                        preferFullVideo = true
+                    )?.takeIf { it.hasFullVideo }
+                },
+                2 to {
+                    gitHubMediaClients.resolveViaOdyseeLbry(
+                        title = track.title,
+                        artist = track.artist,
+                        expectedDurationMs = track.durationMs,
+                        preferFullVideo = true
+                    )?.takeIf { it.hasFullVideo }
+                }
+            )
+            raceTier(fallbackVideo, timeoutMs = 5_000L)?.let { return Result.success(it) }
+            return Result.failure(IllegalStateException("Could not find exact video stream for \"${track.title}\""))
+        } else {
+            val fallbackAudio = listOf<Pair<Int, suspend () -> ResolvedMediaStream?>>(
+                1 to {
+                    jioSaavnClient.resolveStream(
+                        title = track.title,
+                        artist = track.artist,
+                        quality = quality,
+                        includeVideoLookup = false,
+                        expectedDurationMs = track.durationMs
+                    )
+                },
+                1 to {
+                    mornyeProvidersClient.resolveHiFiAudio(
+                        title = track.title,
+                        artist = track.artist,
+                        quality = quality,
+                        expectedDurationMs = track.durationMs
+                    )
+                },
+                2 to {
+                    newPipeClient.resolveSoundCloudAudio(
+                        title = track.title,
+                        artist = track.artist,
+                        expectedDurationMs = track.durationMs
+                    ) ?: alternativeSourcesClient.resolveSoundCloudAudio(
+                        title = track.title,
+                        artist = track.artist,
+                        expectedDurationMs = track.durationMs
+                    )
+                },
+                2 to {
+                    alternativeSourcesClient.resolveAudiusAudio(
+                        title = track.title,
+                        artist = track.artist,
+                        expectedDurationMs = track.durationMs
+                    )
+                }
+            )
+            raceTier(fallbackAudio, timeoutMs = 5_000L)?.let { return Result.success(it) }
+            return Result.failure(IllegalStateException("Could not find exact audio stream for \"${track.title}\""))
+        }
+    }
 
     suspend fun prefetchMediaStream(
         track: Track,
@@ -331,10 +547,11 @@ class MusicRepository(
         skipClients: Set<String>,
         isAllowed: (String, Array<out String>) -> Boolean
     ): ResolvedMediaStream? {
-        // Video Tier 1: Exact Track ID synchronized HD video (max 2 concurrent)
-        val tier1 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
+        // Video Wave 1: Race fast diverse open-source video engines in parallel (NewPipe, InnerTube
+        // ANDROID_VR/TV_EMBEDDED, LibreTube/Piped, Cobalt at priority 1; Dailymotion HD at priority 2).
+        val wave1 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
         if (isAllowed(ProviderIds.NEWPIPE_YT, arrayOf("NEWPIPE_YT"))) {
-            tier1 += 1 to {
+            wave1 += 1 to {
                 newPipeClient.resolveYouTubeStream(
                     videoId = track.id,
                     quality = quality,
@@ -344,7 +561,7 @@ class MusicRepository(
             }
         }
         if (isAllowed(ProviderIds.YOUTUBE_INNERTUBE, arrayOf("YOUTUBE_INNERTUBE"))) {
-            tier1 += 1 to {
+            wave1 += 1 to {
                 youtubeClient.resolveMediaStream(
                     videoId = track.id,
                     quality = quality,
@@ -354,12 +571,28 @@ class MusicRepository(
                 ).getOrNull()?.takeIf { it.hasFullVideo }
             }
         }
-        raceTier(tier1, timeoutMs = 5_800L)?.let { return it }
-
-        // Video Tier 2: Full-length open HD video engines (max 3 concurrent)
-        val tier2 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
+        if (isAllowed(ProviderIds.LIBRETUBE_PIPED, arrayOf("LIBRETUBE_PIPED", "PIPED"))) {
+            wave1 += 1 to {
+                openYouTubeClients.resolveViaLibreTubePiped(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = true
+                )?.takeIf { it.hasFullVideo }
+            }
+        }
+        if (isAllowed(ProviderIds.COBALT_YT, arrayOf("COBALT_YT"))) {
+            wave1 += 1 to {
+                gitHubMediaClients.resolveViaCobalt(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = true
+                )?.takeIf { it.hasFullVideo }
+            }
+        }
         if (isAllowed(ProviderIds.DAILYMOTION, arrayOf("DAILYMOTION"))) {
-            tier2 += 1 to {
+            wave1 += 2 to {
                 videoStreamClient.resolveFullLengthVideoStream(
                     title = track.title,
                     artist = track.artist,
@@ -367,8 +600,22 @@ class MusicRepository(
                 )?.takeIf { it.hasFullVideo }
             }
         }
+        raceTier(wave1, timeoutMs = 4_600L)?.let { return it }
+
+        // Video Wave 2: Invidious (strict media validation) + Decentralized PeerTube + Odysee/LBRY + Vimeo HD
+        val wave2 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
+        if (isAllowed(ProviderIds.INVIDIOUS_YT, arrayOf("INVIDIOUS_YT", "INVIDIOUS"))) {
+            wave2 += 1 to {
+                openYouTubeClients.resolveViaInvidiousClient(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = true
+                )?.takeIf { it.hasFullVideo }
+            }
+        }
         if (isAllowed(ProviderIds.PEERTUBE, arrayOf("PEERTUBE"))) {
-            tier2 += 2 to {
+            wave2 += 2 to {
                 alternativeSourcesClient.resolvePeerTubeStream(
                     title = track.title,
                     artist = track.artist,
@@ -377,8 +624,18 @@ class MusicRepository(
                 )?.takeIf { it.hasFullVideo }
             }
         }
+        if (isAllowed(ProviderIds.ODYSEE_LBRY, arrayOf("ODYSEE_LBRY"))) {
+            wave2 += 2 to {
+                gitHubMediaClients.resolveViaOdyseeLbry(
+                    title = track.title,
+                    artist = track.artist,
+                    expectedDurationMs = track.durationMs,
+                    preferFullVideo = true
+                )?.takeIf { it.hasFullVideo }
+            }
+        }
         if (isAllowed(ProviderIds.VIMEO, arrayOf("VIMEO"))) {
-            tier2 += 2 to {
+            wave2 += 2 to {
                 videoStreamClient.resolveVimeoVideoStream(
                     title = track.title,
                     artist = track.artist,
@@ -386,7 +643,20 @@ class MusicRepository(
                 )?.takeIf { it.hasFullVideo }
             }
         }
-        return raceTier(tier2, timeoutMs = 4_800L)
+        raceTier(wave2, timeoutMs = 4_400L)?.let { return it }
+
+        // Video Wave 3: Graceful native Audio fallback skipping already-failed video hosts
+        // so JioSaavn / SoundCloud / Audius start in <500ms instead of re-probing blocked YT hosts.
+        val alreadyTriedInVideo = setOf(
+            "NEWPIPE_YT", "YOUTUBE_INNERTUBE", "LIBRETUBE_PIPED", "PIPED",
+            "COBALT_YT", "INVIDIOUS_YT", "INVIDIOUS", "DAILYMOTION",
+            "PEERTUBE", "ODYSEE_LBRY", "VIMEO"
+        )
+        val audioFallbackSkips = skipClients + alreadyTriedInVideo
+        val audioAllowed: (String, Array<out String>) -> Boolean = { providerId, keys ->
+            isAllowed(providerId, keys) && keys.none { it in audioFallbackSkips }
+        }
+        return resolveAudioTiered(track, quality, maxVideoHeight, audioFallbackSkips, audioAllowed)
     }
 
     private suspend fun resolveAudioTiered(
@@ -396,10 +666,11 @@ class MusicRepository(
         skipClients: Set<String>,
         isAllowed: (String, Array<out String>) -> Boolean
     ): ResolvedMediaStream? {
-        // Audio Tier 1: Fastest, highest-reliability primary sources (max 3 concurrent)
-        val tier1 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
+        // Audio Wave 1: Exact-ID open clients (NewPipe, LibreTube/Piped, Cobalt) raced alongside
+        // ultra-fast direct music catalogs (JioSaavn 320k, Mornye HiFi / Monochrome)
+        val wave1 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
         if (isAllowed(ProviderIds.NEWPIPE_YT, arrayOf("NEWPIPE_YT"))) {
-            tier1 += 1 to {
+            wave1 += 1 to {
                 newPipeClient.resolveYouTubeStream(
                     videoId = track.id,
                     quality = quality,
@@ -408,8 +679,28 @@ class MusicRepository(
                 )
             }
         }
+        if (isAllowed(ProviderIds.LIBRETUBE_PIPED, arrayOf("LIBRETUBE_PIPED", "PIPED"))) {
+            wave1 += 1 to {
+                openYouTubeClients.resolveViaLibreTubePiped(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = false
+                )
+            }
+        }
+        if (isAllowed(ProviderIds.COBALT_YT, arrayOf("COBALT_YT"))) {
+            wave1 += 1 to {
+                gitHubMediaClients.resolveViaCobalt(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = false
+                )
+            }
+        }
         if (isAllowed(ProviderIds.JIOSAAVN, arrayOf("JIOSAAVN"))) {
-            tier1 += 1 to {
+            wave1 += 2 to {
                 jioSaavnClient.resolveStream(
                     title = track.title,
                     artist = track.artist,
@@ -420,7 +711,7 @@ class MusicRepository(
             }
         }
         if (isAllowed(ProviderIds.MORNYE_HIFI, arrayOf("MORNYE_HIFI", "MORNYE_QOBUZ"))) {
-            tier1 += 1 to {
+            wave1 += 2 to {
                 mornyeProvidersClient.resolveHiFiAudio(
                     title = track.title,
                     artist = track.artist,
@@ -429,12 +720,30 @@ class MusicRepository(
                 )
             }
         }
-        raceTier(tier1, timeoutMs = 4_800L)?.let { return it }
+        raceTier(wave1, timeoutMs = 3_800L)?.let { return it }
 
-        // Audio Tier 2: InnerTube/Mirrors + SoundCloud Native (max 2 concurrent)
-        val tier2 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
+        // Audio Wave 2: Invidious Proxy + Hyperpipe + InnerTube + SoundCloud + Audius
+        val wave2 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
+        if (isAllowed(ProviderIds.INVIDIOUS_YT, arrayOf("INVIDIOUS_YT", "INVIDIOUS"))) {
+            wave2 += 1 to {
+                openYouTubeClients.resolveViaInvidiousClient(
+                    videoId = track.id,
+                    quality = quality,
+                    maxVideoHeight = maxVideoHeight,
+                    preferFullVideo = false
+                )
+            }
+        }
+        if (isAllowed(ProviderIds.HYPERPIPE, arrayOf("HYPERPIPE"))) {
+            wave2 += 1 to {
+                gitHubMediaClients.resolveViaHyperpipeAudio(
+                    videoId = track.id,
+                    quality = quality
+                )
+            }
+        }
         if (isAllowed(ProviderIds.YOUTUBE_INNERTUBE, arrayOf("YOUTUBE_INNERTUBE"))) {
-            tier2 += 1 to {
+            wave2 += 1 to {
                 youtubeClient.resolveMediaStream(
                     videoId = track.id,
                     quality = quality,
@@ -445,7 +754,7 @@ class MusicRepository(
             }
         }
         if (isAllowed(ProviderIds.NEWPIPE_SC, arrayOf("NEWPIPE_SC", "SOUNDCLOUD"))) {
-            tier2 += 2 to {
+            wave2 += 2 to {
                 newPipeClient.resolveSoundCloudAudio(
                     title = track.title,
                     artist = track.artist,
@@ -457,12 +766,8 @@ class MusicRepository(
                 )
             }
         }
-        raceTier(tier2, timeoutMs = 4_500L)?.let { return it }
-
-        // Audio Tier 3: Open decentralized fallbacks (max 3 concurrent)
-        val tier3 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
         if (isAllowed(ProviderIds.AUDIUS, arrayOf("AUDIUS"))) {
-            tier3 += 1 to {
+            wave2 += 2 to {
                 alternativeSourcesClient.resolveAudiusAudio(
                     title = track.title,
                     artist = track.artist,
@@ -470,8 +775,12 @@ class MusicRepository(
                 )
             }
         }
+        raceTier(wave2, timeoutMs = 3_600L)?.let { return it }
+
+        // Audio Wave 3: Bandcamp + Dailymotion + PeerTube + Odysee/LBRY + Internet Archive
+        val wave3 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
         if (isAllowed(ProviderIds.NEWPIPE_BC, arrayOf("NEWPIPE_BC"))) {
-            tier3 += 1 to {
+            wave3 += 1 to {
                 newPipeClient.resolveBandcampAudio(
                     title = track.title,
                     artist = track.artist,
@@ -480,7 +789,7 @@ class MusicRepository(
             }
         }
         if (isAllowed(ProviderIds.DAILYMOTION, arrayOf("DAILYMOTION"))) {
-            tier3 += 2 to {
+            wave3 += 2 to {
                 videoStreamClient.resolveFullLengthVideoStream(
                     title = track.title,
                     artist = track.artist,
@@ -488,12 +797,8 @@ class MusicRepository(
                 )
             }
         }
-        raceTier(tier3, timeoutMs = 4_000L)?.let { return it }
-
-        // Final archive/federation fallback
-        val tier4 = mutableListOf<Pair<Int, suspend () -> ResolvedMediaStream?>>()
         if (isAllowed(ProviderIds.PEERTUBE, arrayOf("PEERTUBE"))) {
-            tier4 += 1 to {
+            wave3 += 2 to {
                 alternativeSourcesClient.resolvePeerTubeStream(
                     title = track.title,
                     artist = track.artist,
@@ -502,8 +807,18 @@ class MusicRepository(
                 )
             }
         }
+        if (isAllowed(ProviderIds.ODYSEE_LBRY, arrayOf("ODYSEE_LBRY"))) {
+            wave3 += 2 to {
+                gitHubMediaClients.resolveViaOdyseeLbry(
+                    title = track.title,
+                    artist = track.artist,
+                    expectedDurationMs = track.durationMs,
+                    preferFullVideo = false
+                )
+            }
+        }
         if (isAllowed(ProviderIds.ARCHIVE_ORG, arrayOf("ARCHIVE_ORG"))) {
-            tier4 += 1 to {
+            wave3 += 2 to {
                 alternativeSourcesClient.resolveArchiveOrgAudio(
                     title = track.title,
                     artist = track.artist,
@@ -511,7 +826,7 @@ class MusicRepository(
                 )
             }
         }
-        return raceTier(tier4, timeoutMs = 3_800L)
+        return raceTier(wave3, timeoutMs = 3_400L)
     }
 
     private suspend fun raceTier(
@@ -549,7 +864,7 @@ class MusicRepository(
                         }
                         if (bestSecondary == null || priority < bestSecondary.first) {
                             bestSecondary = priority to stream
-                            secondaryDeadlineMs = System.currentTimeMillis() + 600L
+                            secondaryDeadlineMs = System.currentTimeMillis() + 400L
                         }
                     }
                 }
@@ -722,5 +1037,15 @@ class MusicRepository(
         } else {
             entries.firstOrNull { it.mediaType == DownloadMediaType.AUDIO } ?: entries.first()
         }
+    }
+
+    private companion object {
+        val EXACT_ID_SOURCES = setOf(
+            "NEWPIPE_YT", "LIBRETUBE_PIPED", "INVIDIOUS_YT", "COBALT_YT", "HYPERPIPE",
+            "IOS", "ANDROID_VR", "ANDROID_TESTSUITE",
+            "TVHTML5", "IOS_MUSIC", "ANDROID_VR_LEGACY", "TV_EMBEDDED",
+            "WEB_CREATOR", "MWEB", "ANDROID", "ANDROID_MUSIC",
+            "INVIDIOUS", "PIPED"
+        )
     }
 }

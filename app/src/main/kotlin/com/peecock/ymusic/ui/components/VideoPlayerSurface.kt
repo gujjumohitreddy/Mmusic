@@ -166,8 +166,10 @@ fun VideoPlayerSurface(
                         }
                     },
                     update = { container ->
-                        attachedWebContainer = container
-                        webPlayerController.attachVisibleVideoContainer(container)
+                        if (attachedWebContainer !== container) {
+                            attachedWebContainer = container
+                            webPlayerController.attachVisibleVideoContainer(container)
+                        }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -179,6 +181,7 @@ fun VideoPlayerSurface(
                         AspectRatioFrameLayout(ctx).apply {
                             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                             setAspectRatio(videoAspectRatio)
+                            tag = videoAspectRatio
                             val videoView = createVideoOutputView(ctx, useSurfaceViewFallback)
                             addView(videoView)
                             attachedMainView = videoView
@@ -186,8 +189,11 @@ fun VideoPlayerSurface(
                         }
                     },
                     update = { container ->
-                        container.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        container.setAspectRatio(videoAspectRatio)
+                        val lastRatio = container.tag as? Float
+                        if (lastRatio == null || kotlin.math.abs(lastRatio - videoAspectRatio) > 0.01f) {
+                            container.setAspectRatio(videoAspectRatio)
+                            container.tag = videoAspectRatio
+                        }
                         val videoView = container.getChildAt(0)
                         if (videoView != null && attachedMainView !== videoView) {
                             attachedMainView = videoView

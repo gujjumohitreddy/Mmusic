@@ -67,6 +67,9 @@ data class SearchUiState(
     val isLoading: Boolean = false,
     val hasSearched: Boolean = false,
     val results: List<Track> = emptyList(),
+    val relatedResults: List<Track> = emptyList(),
+    val relatedSeedTitle: String? = null,
+    val isLoadingRelated: Boolean = false,
     val suggestions: List<String> = emptyList(),
     val errorMessage: String? = null
 )
@@ -174,6 +177,7 @@ class YMusicViewModel(
 
     private var homeJob: Job? = null
     private var searchJob: Job? = null
+    private var relatedSearchJob: Job? = null
     private var suggestionsJob: Job? = null
 
     private val safeHandler = CoroutineExceptionHandler { _, _ -> }
@@ -412,11 +416,15 @@ class YMusicViewModel(
         suggestionsJob?.cancel()
         if (query.isBlank()) {
             searchJob?.cancel()
+            relatedSearchJob?.cancel()
             _searchState.update {
                 it.copy(
                     isLoading = false,
                     hasSearched = false,
                     results = emptyList(),
+                    relatedResults = emptyList(),
+                    relatedSeedTitle = null,
+                    isLoadingRelated = false,
                     suggestions = emptyList(),
                     errorMessage = null
                 )
@@ -451,12 +459,16 @@ class YMusicViewModel(
         val query = (explicitQuery ?: _searchState.value.query).trim()
         if (query.isEmpty()) return
         searchJob?.cancel()
+        relatedSearchJob?.cancel()
         suggestionsJob?.cancel()
         _searchState.update {
             it.copy(
                 query = query,
                 isLoading = true,
                 hasSearched = true,
+                relatedResults = emptyList(),
+                relatedSeedTitle = null,
+                isLoadingRelated = false,
                 suggestions = emptyList(),
                 errorMessage = null
             )
@@ -466,14 +478,39 @@ class YMusicViewModel(
             runCatching {
                 repository.searchTracks(query, _searchState.value.filter, primaryRegion)
             }.onSuccess { tracks ->
+                val topTrack = tracks.firstOrNull()
                 _searchState.update {
-                    it.copy(isLoading = false, results = tracks, errorMessage = null)
+                    it.copy(
+                        isLoading = false,
+                        results = tracks,
+                        relatedSeedTitle = topTrack?.title,
+                        isLoadingRelated = topTrack != null,
+                        errorMessage = null
+                    )
+                }
+                if (topTrack != null) {
+                    val excludeIds = tracks.mapTo(HashSet()) { it.id }
+                    relatedSearchJob = viewModelScope.launch(safeHandler) {
+                        val related = runCatching {
+                            repository.fetchRelatedTracksForSearch(topTrack, excludeIds)
+                        }.getOrDefault(emptyList())
+                        if (_searchState.value.query.trim() == query) {
+                            _searchState.update {
+                                it.copy(
+                                    relatedResults = related,
+                                    isLoadingRelated = false
+                                )
+                            }
+                        }
+                    }
                 }
             }.onFailure { err ->
                 _searchState.update {
                     it.copy(
                         isLoading = false,
                         results = emptyList(),
+                        relatedResults = emptyList(),
+                        isLoadingRelated = false,
                         errorMessage = err.localizedMessage ?: "Search failed. Please try again."
                     )
                 }

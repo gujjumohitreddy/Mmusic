@@ -93,17 +93,22 @@ class NewPipeStreamClient(
         val rawMuxedUrl = bestMuxed?.content?.takeIf { it.startsWith("http") }
         val rawAdaptiveVideoUrl = bestAdaptiveVideo?.content?.takeIf { it.startsWith("http") }
 
-        // Verify actual HTTP 200/206 playability (including deep HLS segment check!) before returning
+        val streamUserAgent = resolveUserAgentForStreamUrl(rawAudioUrl)
+        val muxedUserAgent = rawMuxedUrl?.let { resolveUserAgentForStreamUrl(it) } ?: streamUserAgent
+        val videoUserAgent = rawAdaptiveVideoUrl?.let { resolveUserAgentForStreamUrl(it) } ?: streamUserAgent
+        val hlsUserAgent = rawHls?.let { resolveUserAgentForStreamUrl(it) } ?: streamUserAgent
+
+        // Verify actual HTTP 200/206 playability using the exact User-Agent matching the client URL
         coroutineScope {
-            val audioDeferred = async { verifyPlayableUrl(rawAudioUrl) }
-            val muxedDeferred = rawMuxedUrl?.let { url -> async { verifyPlayableUrl(url) } }
+            val audioDeferred = async { verifyPlayableUrl(rawAudioUrl, streamUserAgent) }
+            val muxedDeferred = rawMuxedUrl?.let { url -> async { verifyPlayableUrl(url, muxedUserAgent) } }
             val videoDeferred = if (preferFullVideo && rawAdaptiveVideoUrl != null) {
-                async { verifyPlayableUrl(rawAdaptiveVideoUrl) }
+                async { verifyPlayableUrl(rawAdaptiveVideoUrl, videoUserAgent) }
             } else {
                 null
             }
             val hlsDeferred = if (preferFullVideo && rawHls != null) {
-                async { verifyPlayableUrl(rawHls) }
+                async { verifyPlayableUrl(rawHls, hlsUserAgent) }
             } else {
                 null
             }
@@ -125,6 +130,13 @@ class NewPipeStreamClient(
 
             if (preferFullVideo && validMuxed == null && validAdaptiveVideo == null && validHls == null) {
                 return@coroutineScope null
+            }
+
+            val effectiveUa = when {
+                preferFullVideo && validHls != null -> hlsUserAgent
+                preferFullVideo && validMuxed != null -> muxedUserAgent
+                preferFullVideo && validAdaptiveVideo != null -> videoUserAgent
+                else -> streamUserAgent
             }
 
             val bitrateKbps = (bestAudio?.averageBitrate ?: 128).coerceAtLeast(64)
@@ -149,7 +161,7 @@ class NewPipeStreamClient(
                 audioCodecLabel = "NewPipe $codecName • $bitrateKbps kbps",
                 audioBitrateKbps = bitrateKbps,
                 videoResolutionLabel = resLabel,
-                userAgent = DESKTOP_UA,
+                userAgent = effectiveUa,
                 sourceClient = "NEWPIPE_YT"
             )
         }
@@ -401,59 +413,17 @@ class NewPipeStreamClient(
      * playlists by probing an actual media segment inside the manifest (rejecting playlists
      * whose master returns 200 OK but whose segments return HTTP 403).
      */
-    private suspend fun verifyPlayableUrl(url: String): Boolean {
-        return withTimeoutOrNull(2_400L) {
-            verifyPlayableUrlInternal(url, depth = 0)
+    private suspend fun verifyPlayableUrl(
+        url: String,
+        userAgent: String = DESKTOP_UA
+    ): Boolean {
+        return withTimeoutOrNull(2_000L) {
+            MediaUrlValidator.verifyDirectOrHls(
+                client = probeClient,
+                url = url,
+                userAgent = userAgent
+            )
         } == true
-    }
-
-    private fun verifyPlayableUrlInternal(url: String, depth: Int): Boolean {
-        if (!url.startsWith("http") || depth > 2) return false
-        return runCatching {
-            val isHls = url.contains(".m3u8", ignoreCase = true) || url.contains("/manifest/hls", ignoreCase = true)
-            if (isHls) {
-                val req = okhttp3.Request.Builder()
-                    .url(url)
-                    .header("User-Agent", DESKTOP_UA)
-                    .get()
-                    .build()
-                probeClient.newCall(req).execute().use { resp ->
-                    if (resp.code !in 200..299) return@runCatching false
-                    val body = resp.body?.string().orEmpty()
-                    val firstEntry = extractFirstHlsEntryUrl(url, body) ?: return@runCatching false
-                    if (firstEntry.contains(".m3u8", ignoreCase = true) && depth < 2) {
-                        verifyPlayableUrlInternal(firstEntry, depth + 1)
-                    } else {
-                        probeDirectByteRange(firstEntry)
-                    }
-                }
-            } else {
-                probeDirectByteRange(url)
-            }
-        }.getOrDefault(false)
-    }
-
-    private fun probeDirectByteRange(url: String): Boolean {
-        val req = okhttp3.Request.Builder()
-            .url(url)
-            .header("User-Agent", DESKTOP_UA)
-            .header("Range", "bytes=0-1")
-            .get()
-            .build()
-        probeClient.newCall(req).execute().use { resp ->
-            if (resp.code in 200..299) return true
-            if (resp.code == 416 || resp.code == 405) {
-                val headReq = okhttp3.Request.Builder()
-                    .url(url)
-                    .header("User-Agent", DESKTOP_UA)
-                    .head()
-                    .build()
-                probeClient.newCall(headReq).execute().use { headResp ->
-                    return headResp.code in 200..299
-                }
-            }
-            return false
-        }
     }
 
     private class OkHttpNewPipeDownloader(
@@ -483,8 +453,10 @@ class NewPipeStreamClient(
                 builder.header("Cookie", YOUTUBE_CONSENT_COOKIE)
             }
 
+            // Preserve NewPipeExtractor's own client User-Agent (e.g., ANDROID / IOS InnerTube clients)
+            // instead of overwriting it with Firefox DESKTOP_UA.
             headers.forEach { (key, values) ->
-                if (!key.equals("User-Agent", ignoreCase = true)) {
+                if (values.isNotEmpty()) {
                     builder.removeHeader(key)
                     values.forEach { value ->
                         builder.addHeader(key, value)
@@ -515,8 +487,23 @@ class NewPipeStreamClient(
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0"
 
+        const val ANDROID_CLIENT_UA =
+            "com.google.android.youtube/19.45.38 (Linux; U; Android 14; en_US; Pixel 8 Pro) gzip"
+
+        const val IOS_CLIENT_UA =
+            "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)"
+
         const val YOUTUBE_CONSENT_COOKIE =
             "SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb.20250101-00-p0.en+FX+111"
+
+        fun resolveUserAgentForStreamUrl(url: String): String {
+            return when {
+                url.contains("c=ANDROID_VR", ignoreCase = true) -> YouTubeMusicClient.ANDROID_VR_USER_AGENT
+                url.contains("c=ANDROID", ignoreCase = true) -> ANDROID_CLIENT_UA
+                url.contains("c=IOS", ignoreCase = true) -> IOS_CLIENT_UA
+                else -> DESKTOP_UA
+            }
+        }
 
         fun extractFirstHlsEntryUrl(playlistUrl: String, playlistBody: String): String? {
             val baseUri = runCatching { URI(playlistUrl) }.getOrNull()

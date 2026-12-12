@@ -155,13 +155,6 @@ class YouTubeMusicClient {
     private val playerProfiles: List<InnerTubeClientProfile> by lazy {
         listOf(
             InnerTubeClientProfile(
-                label = "IOS",
-                clientNameId = "5",
-                clientVersion = "20.10.4",
-                userAgent = IOS_USER_AGENT,
-                buildContext = { visitor -> iosContext(visitor) }
-            ),
-            InnerTubeClientProfile(
                 label = "ANDROID_VR",
                 clientNameId = "28",
                 clientVersion = "1.65.10",
@@ -169,11 +162,25 @@ class YouTubeMusicClient {
                 buildContext = { visitor -> androidVrContext("1.65.10", visitor) }
             ),
             InnerTubeClientProfile(
-                label = "ANDROID_TESTSUITE",
-                clientNameId = "30",
-                clientVersion = "1.9",
-                userAgent = ANDROID_TESTSUITE_USER_AGENT,
-                buildContext = { visitor -> androidTestsuiteContext(visitor) }
+                label = "TV_EMBEDDED",
+                clientNameId = "85",
+                clientVersion = "2.0",
+                userAgent = TV_USER_AGENT,
+                buildContext = { visitor -> tvEmbeddedContext(visitor) }
+            ),
+            InnerTubeClientProfile(
+                label = "ANDROID_VR_LEGACY",
+                clientNameId = "28",
+                clientVersion = "1.43.32",
+                userAgent = ANDROID_VR_LEGACY_USER_AGENT,
+                buildContext = { visitor -> androidVrContext("1.43.32", visitor) }
+            ),
+            InnerTubeClientProfile(
+                label = "IOS",
+                clientNameId = "5",
+                clientVersion = "20.10.4",
+                userAgent = IOS_USER_AGENT,
+                buildContext = { visitor -> iosContext(visitor) }
             ),
             InnerTubeClientProfile(
                 label = "TVHTML5",
@@ -192,18 +199,11 @@ class YouTubeMusicClient {
                 buildContext = { visitor -> iosMusicContext(visitor) }
             ),
             InnerTubeClientProfile(
-                label = "ANDROID_VR_LEGACY",
-                clientNameId = "28",
-                clientVersion = "1.43.32",
-                userAgent = ANDROID_VR_LEGACY_USER_AGENT,
-                buildContext = { visitor -> androidVrContext("1.43.32", visitor) }
-            ),
-            InnerTubeClientProfile(
-                label = "TV_EMBEDDED",
-                clientNameId = "85",
-                clientVersion = "2.0",
-                userAgent = TV_USER_AGENT,
-                buildContext = { visitor -> tvEmbeddedContext(visitor) }
+                label = "ANDROID_TESTSUITE",
+                clientNameId = "30",
+                clientVersion = "1.9",
+                userAgent = ANDROID_TESTSUITE_USER_AGENT,
+                buildContext = { visitor -> androidTestsuiteContext(visitor) }
             ),
             InnerTubeClientProfile(
                 label = "WEB_CREATOR",
@@ -616,16 +616,16 @@ class YouTubeMusicClient {
         // Fast non-blocking visitor lookup (<= 750ms) so cold starts never stall playback
         val visitor = withTimeoutOrNull(750L) { getOrFetchVisitorData() }
 
-        // Wave 1: Race top 3 healthy InnerTube profiles only (keeps socket count tiny & fast)
-        val wave1: ResolvedMediaStream? = withTimeoutOrNull(3_600L) {
+        // Wave 1: Race top 4 healthy InnerTube profiles (ANDROID_VR, TV_EMBEDDED, ANDROID_VR_LEGACY, IOS)
+        val wave1: ResolvedMediaStream? = withTimeoutOrNull(3_800L) {
             coroutineScope {
                 val eligibleProfiles = playerProfiles.filter { it.label !in skipClients }
                 val activeProfiles = (eligibleProfiles.filter { isSourceHealthy(it.label) }
                     .ifEmpty { eligibleProfiles })
-                    .take(3)
+                    .take(4)
                 if (activeProfiles.isEmpty()) return@coroutineScope null
 
-                val results = Channel<ResolvedMediaStream?>(Channel.UNLIMITED)
+                val results = Channel<Pair<Boolean, ResolvedMediaStream?>>(Channel.UNLIMITED)
                 activeProfiles.forEach { profile ->
                     launch {
                         val stream = withTimeoutOrNull(3_200L) {
@@ -634,15 +634,16 @@ class YouTubeMusicClient {
                             }.getOrNull()?.let { sanitizePlayableStream(it, preferFullVideo) }
                         }
                         if (stream != null) markSourceSucceeded(profile.label) else markSourceFailed(profile.label)
-                        results.trySend(stream)
+                        results.trySend(true to stream)
                     }
                 }
 
                 var bestAudioOnly: ResolvedMediaStream? = null
                 var received = 0
                 while (received < activeProfiles.size) {
-                    val next = withTimeoutOrNull(3_300L) { results.receive() } ?: break
+                    val entry = withTimeoutOrNull(3_300L) { results.receive() } ?: break
                     received++
+                    val next = entry.second
                     if (next != null) {
                         if (!preferFullVideo || next.hasFullVideo) {
                             coroutineContext.cancelChildren()
@@ -675,7 +676,7 @@ class YouTubeMusicClient {
                 val totalTasks = invList.size + pipedList.size
                 if (totalTasks == 0) return@coroutineScope null
 
-                val results = Channel<ResolvedMediaStream?>(Channel.UNLIMITED)
+                val results = Channel<Pair<Boolean, ResolvedMediaStream?>>(Channel.UNLIMITED)
                 invList.forEach { instance ->
                     launch {
                         val stream = withTimeoutOrNull(3_400L) {
@@ -684,7 +685,7 @@ class YouTubeMusicClient {
                             }.getOrNull()?.let { sanitizePlayableStream(it, preferFullVideo) }
                         }
                         if (stream != null) markSourceSucceeded(instance) else markSourceFailed(instance)
-                        results.trySend(stream)
+                        results.trySend(true to stream)
                     }
                 }
                 pipedList.forEach { instance ->
@@ -695,15 +696,16 @@ class YouTubeMusicClient {
                             }.getOrNull()?.let { sanitizePlayableStream(it, preferFullVideo) }
                         }
                         if (stream != null) markSourceSucceeded(instance) else markSourceFailed(instance)
-                        results.trySend(stream)
+                        results.trySend(true to stream)
                     }
                 }
 
                 var bestAudioOnly: ResolvedMediaStream? = null
                 var received = 0
                 while (received < totalTasks) {
-                    val next = withTimeoutOrNull(3_500L) { results.receive() } ?: break
+                    val entry = withTimeoutOrNull(3_500L) { results.receive() } ?: break
                     received++
+                    val next = entry.second
                     if (next != null) {
                         if (!preferFullVideo || next.hasFullVideo) {
                             coroutineContext.cancelChildren()
@@ -795,7 +797,7 @@ class YouTubeMusicClient {
     private suspend fun probeUrlPlayable(url: String, userAgent: String, depth: Int = 0): Boolean {
         if (!url.startsWith("http") || depth > 2) return false
         return runCatching {
-            withTimeoutOrNull(2_400L) {
+            withTimeoutOrNull(2_200L) {
                 val isHls = url.contains(".m3u8", ignoreCase = true) ||
                     url.contains("/manifest/hls", ignoreCase = true)
                 if (isHls) {
@@ -804,6 +806,9 @@ class YouTubeMusicClient {
                     }
                     if (resp.status.value !in 200..299) return@withTimeoutOrNull false
                     val body = resp.bodyAsText()
+                    if (!MediaUrlValidator.isPlayableHlsManifest(resp.headers["Content-Type"], body)) {
+                        return@withTimeoutOrNull false
+                    }
                     val firstEntry = NewPipeStreamClient.extractFirstHlsEntryUrl(url, body)
                         ?: return@withTimeoutOrNull false
                     if ((firstEntry.contains(".m3u8", ignoreCase = true) || firstEntry.contains("/manifest/hls", ignoreCase = true)) && depth < 2) {
@@ -824,12 +829,13 @@ class YouTubeMusicClient {
             header("Range", "bytes=0-1")
         }
         return if (rangeResp.status.value in 200..299) {
-            true
+            MediaUrlValidator.isPlayableMediaContentType(rangeResp.headers["Content-Type"])
         } else if (rangeResp.status.value == 416 || rangeResp.status.value == 405) {
             val headResp = fastStreamClient.head(url) {
                 header("User-Agent", userAgent)
             }
-            headResp.status.value in 200..299
+            headResp.status.value in 200..299 &&
+                MediaUrlValidator.isPlayableMediaContentType(headResp.headers["Content-Type"])
         } else {
             false
         }

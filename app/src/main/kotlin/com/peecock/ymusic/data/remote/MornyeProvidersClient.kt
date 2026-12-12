@@ -288,12 +288,13 @@ class MornyeProvidersClient(
                     header("Range", "bytes=0-1")
                 }
                 if (rangeResp.status.value in 200..299) {
-                    true
+                    MediaUrlValidator.isPlayableMediaContentType(rangeResp.headers["Content-Type"])
                 } else if (rangeResp.status.value == 405 || rangeResp.status.value == 416) {
                     val headResp = httpClient.head(url) {
                         header("User-Agent", VideoStreamClient.CHROME_UA)
                     }
-                    headResp.status.value in 200..299
+                    headResp.status.value in 200..299 &&
+                        MediaUrlValidator.isPlayableMediaContentType(headResp.headers["Content-Type"])
                 } else {
                     false
                 }

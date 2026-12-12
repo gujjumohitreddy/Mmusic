@@ -106,40 +106,47 @@ class VideoStreamClient {
         cleanTitle: String,
         cleanArtist: String,
         expectedDurationMs: Long
-    ): ResolvedVideoCandidate? {
+    ): ResolvedVideoCandidate? = coroutineScope {
         val queries = buildList {
             if (cleanArtist.isNotBlank() && !isGenericLabel(cleanArtist)) {
+                add("$cleanTitle $cleanArtist official video")
                 add("$cleanTitle $cleanArtist")
+            } else {
+                add("$cleanTitle video song")
+                add(cleanTitle)
             }
-            add("$cleanTitle official music video")
-            add(cleanTitle)
-        }.distinct()
+        }.distinct().take(2)
 
-        for (query in queries) {
-            val response = runCatching {
-                httpClient.get("https://api.dailymotion.com/videos") {
-                    parameter("search", query)
-                    parameter("fields", "id,title,duration,channel")
-                    parameter("limit", "6")
-                    parameter("sort", "relevance")
-                    header("User-Agent", CHROME_UA)
-                }
-            }.getOrNull() ?: continue
+        val candidateIds = queries.map { query ->
+            async {
+                val response = runCatching {
+                    withTimeoutOrNull(2_200L) {
+                        httpClient.get("https://api.dailymotion.com/videos") {
+                            parameter("search", query)
+                            parameter("fields", "id,title,duration,channel")
+                            parameter("limit", "12")
+                            parameter("sort", "relevance")
+                            header("User-Agent", CHROME_UA)
+                        }
+                    }
+                }.getOrNull() ?: return@async emptyList()
 
-            if (!response.status.isSuccess()) continue
-            val root = runCatching {
-                json.parseToJsonElement(response.bodyAsText()).jsonObject
-            }.getOrNull() ?: continue
-            val list = root["list"]?.jsonArray ?: continue
-            if (list.isEmpty()) continue
+                if (!response.status.isSuccess()) return@async emptyList()
+                val root = runCatching {
+                    json.parseToJsonElement(response.bodyAsText()).jsonObject
+                }.getOrNull() ?: return@async emptyList()
+                val list = root["list"]?.jsonArray ?: return@async emptyList()
+                if (list.isEmpty()) return@async emptyList()
 
-            val scoredIds = scoreDailymotionCandidates(list, rawTitle, cleanTitle, cleanArtist, expectedDurationMs)
-            for (videoId in scoredIds.take(2)) {
-                val stream = fetchDailymotionMetadataStream(videoId)
-                if (stream != null) return stream
+                scoreDailymotionCandidates(list, rawTitle, cleanTitle, cleanArtist, expectedDurationMs)
             }
+        }.flatMap { it.await() }.distinct()
+
+        for (videoId in candidateIds.take(3)) {
+            val stream = fetchDailymotionMetadataStream(videoId)
+            if (stream != null) return@coroutineScope stream
         }
-        return null
+        null
     }
 
     suspend fun resolveFullLengthVideoStream(
@@ -151,7 +158,7 @@ class VideoStreamClient {
         val cleanArtist = JioSaavnClient.cleanArtistName(artist)
         if (cleanTitle.isBlank()) return@withContext null
 
-        val candidate = withTimeoutOrNull(3_800L) {
+        val candidate = withTimeoutOrNull(4_200L) {
             fetchDailymotionMusicVideo(title, cleanTitle, cleanArtist, expectedDurationMs)
         } ?: return@withContext null
 
@@ -272,14 +279,20 @@ class VideoStreamClient {
     private suspend fun probeReachable(url: String, referer: String): Boolean {
         return runCatching {
             withTimeoutOrNull(2_200L) {
+                val isHls = url.contains(".m3u8", ignoreCase = true)
                 val probe = httpClient.get(url) {
                     header("User-Agent", CHROME_UA)
                     header("Referer", referer)
-                    if (!url.contains(".m3u8", ignoreCase = true)) {
+                    if (!isHls) {
                         header("Range", "bytes=0-1")
                     }
                 }
-                probe.status.value in 200..299
+                if (probe.status.value !in 200..299) return@withTimeoutOrNull false
+                if (isHls) {
+                    MediaUrlValidator.isPlayableHlsManifest(probe.headers["Content-Type"], probe.bodyAsText())
+                } else {
+                    MediaUrlValidator.isPlayableMediaContentType(probe.headers["Content-Type"])
+                }
             }
         }.getOrNull() == true
     }

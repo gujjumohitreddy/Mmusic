@@ -92,11 +92,34 @@ class ProviderPreferences(context: Context) {
 
     private fun loadEnabledProviders(): Set<String> {
         val stored = runCatching { prefs.getStringSet(KEY_ENABLED_PROVIDERS, null) }.getOrNull()
-        return if (stored == null) {
-            ProviderIds.defaultEnabledIds
-        } else {
-            stored.toSet()
+        val known = runCatching { prefs.getStringSet(KEY_KNOWN_PROVIDERS, null) }.getOrNull()
+        val defaults = ProviderIds.defaultEnabledIds
+        if (stored == null) {
+            runCatching { prefs.edit().putStringSet(KEY_KNOWN_PROVIDERS, defaults).apply() }
+            return defaults
         }
+        val merged = stored.toMutableSet()
+        val newlyIntroduced = if (known == null) {
+            setOf(
+                ProviderIds.LIBRETUBE_PIPED,
+                ProviderIds.INVIDIOUS_YT,
+                ProviderIds.COBALT_YT,
+                ProviderIds.HYPERPIPE,
+                ProviderIds.ODYSEE_LBRY
+            )
+        } else {
+            defaults - known
+        }
+        if (newlyIntroduced.isNotEmpty()) {
+            merged.addAll(newlyIntroduced)
+            runCatching {
+                prefs.edit()
+                    .putStringSet(KEY_ENABLED_PROVIDERS, merged)
+                    .putStringSet(KEY_KNOWN_PROVIDERS, defaults)
+                    .apply()
+            }
+        }
+        return merged
     }
 
     private fun loadRepositories(): List<ExtensionRepositoryConfig> {
@@ -128,6 +151,7 @@ class ProviderPreferences(context: Context) {
     companion object {
         private const val PREFS_NAME = "mornye_ymusic_prefs"
         private const val KEY_ENABLED_PROVIDERS = "enabled_media_providers"
+        private const val KEY_KNOWN_PROVIDERS = "known_media_providers"
         private const val KEY_CUSTOM_REPOS = "custom_extension_repos"
         private const val KEY_HIFI_ENDPOINT = "custom_hifi_endpoint"
         private const val KEY_QOBUZ_ENDPOINT = "custom_qobuz_endpoint"

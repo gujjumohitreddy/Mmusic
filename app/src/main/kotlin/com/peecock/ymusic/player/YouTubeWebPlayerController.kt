@@ -3,9 +3,6 @@ package com.peecock.ymusic.player
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -46,9 +43,6 @@ class YouTubeWebPlayerController(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val audioManager: AudioManager? =
-        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    private var audioFocusRequest: AudioFocusRequest? = null
     private var listener: Listener? = null
 
     private var webView: WebView? = null
@@ -68,40 +62,8 @@ class YouTubeWebPlayerController(
     private var pendingPlaybackRate: Float = 1.0f
     private var pendingVolumePercent: Int = 100
     private var lastReportedPlaying = false
+    private var lastReportedBuffering = false
     private var hasStartedPlayingCurrentLoad = false
-
-    private fun requestWebAudioFocus() {
-        val am = audioManager ?: return
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    .build()
-                    .also { audioFocusRequest = it }
-                am.requestAudioFocus(req)
-            } else {
-                @Suppress("DEPRECATION")
-                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
-            }
-        }
-    }
-
-    private fun abandonWebAudioFocus() {
-        val am = audioManager ?: return
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION")
-                am.abandonAudioFocus(null)
-            }
-        }
-    }
 
     private val playbackWatchdog = Runnable {
         if (isStopped) return@Runnable
@@ -110,7 +72,7 @@ class YouTubeWebPlayerController(
             if (!isDirectWatchMode) {
                 listener?.onEmbedBlocked(vid, WATCHDOG_TIMEOUT_ERROR)
             } else {
-                // Ensure the direct watch bridge is active, nudge video playback once, and clear endless spinner
+                // Single gentle nudge if initial playback hasn't started yet; never loop.
                 injectDirectWatchBridge()
                 if (!isUserPaused) {
                     evalJs("if(window.__mmusicForcePlay){window.__mmusicForcePlay();}")
@@ -187,7 +149,6 @@ class YouTubeWebPlayerController(
     fun loadDirectMobileWatch(videoId: String, startPositionMs: Long = 0L) {
         mainHandler.post {
             cancelWatchdog()
-            requestWebAudioFocus()
             val wv = ensureWebView() ?: return@post
             wv.onResume()
             isStopped = false
@@ -198,6 +159,8 @@ class YouTubeWebPlayerController(
             isDirectWatchMode = true
             isIframePageLoaded = false
             isPlayerReady = false
+            lastReportedPlaying = false
+            lastReportedBuffering = true
             hasStartedPlayingCurrentLoad = false
 
             scheduleWatchdog()
@@ -215,14 +178,13 @@ class YouTubeWebPlayerController(
     fun play() {
         mainHandler.post {
             isUserPaused = false
-            requestWebAudioFocus()
             val wv = webView ?: return@post
             wv.onResume()
             if (isDirectWatchMode) {
                 evalJs(
                     "window.__mmusicStopped=false; window.__mmusicUserPaused=false; " +
                         "if(window.__mmusicForcePlay){window.__mmusicForcePlay();} " +
-                        "else { var v=document.querySelector('video'); if(v){v.muted=false; v.play().catch(function(){ v.muted=true; v.play().then(function(){ setTimeout(function(){ v.muted=false; }, 200); }).catch(function(){}); });} }"
+                        "else { var v=document.querySelector('video'); if(v){v.muted=false; v.play().catch(function(){});} }"
                 )
             } else if (isPlayerReady) {
                 evalJs("window.mmusicPlay();")
@@ -250,20 +212,20 @@ class YouTubeWebPlayerController(
     fun stopAndMute() {
         mainHandler.post {
             cancelWatchdog()
-            abandonWebAudioFocus()
             isStopped = true
             isUserPaused = true
             currentVideoId = null
             pendingVideoId = null
             lastReportedPlaying = false
+            lastReportedBuffering = false
             hasStartedPlayingCurrentLoad = false
             val wv = webView ?: return@post
             if (isDirectWatchMode) {
-                evalJs("window.__mmusicStopped=true; window.__mmusicUserPaused=true; var v=document.querySelector('video'); if(v){v.muted=true; v.pause(); v.src='';}")
+                evalJs("window.__mmusicStopped=true; window.__mmusicUserPaused=true; if(window.__mmusicTimer){clearInterval(window.__mmusicTimer); window.__mmusicTimer=null;} var v=document.querySelector('video'); if(v){v.muted=true; v.pause(); v.src='';}")
             } else if (isPlayerReady) {
                 evalJs("window.mmusicStop();")
             }
-            // Fully unload page so no delayed YouTube iframe ready/autoplay callback can leak audio
+            // Fully unload page so no delayed YouTube ready/autoplay callback can leak audio
             isIframePageLoaded = false
             isPlayerReady = false
             isDirectWatchMode = false
@@ -442,7 +404,7 @@ class YouTubeWebPlayerController(
     private fun reparentWebView(wv: WebView, target: FrameLayout) {
         val currentParent = wv.parent as? ViewGroup
         if (currentParent === target) return
-        val shouldKeepPlaying = !isStopped && !isUserPaused && currentVideoId != null
+        val wasActivelyPlaying = !isStopped && !isUserPaused && lastReportedPlaying && currentVideoId != null
         currentParent?.removeView(wv)
         target.removeAllViews()
         target.addView(
@@ -452,15 +414,14 @@ class YouTubeWebPlayerController(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
-        // Chromium automatically pauses HTML5 <video> when detached from a ViewGroup;
-        // resume cleanly after attaching to the new container.
-        if (shouldKeepPlaying) {
+        // Only resume once if the video was genuinely playing before container transition
+        if (wasActivelyPlaying) {
             wv.onResume()
             mainHandler.postDelayed({
                 if (!isStopped && !isUserPaused && webView === wv) {
                     evalJs("if(window.__mmusicForcePlay){window.__mmusicForcePlay();}")
                 }
-            }, 180L)
+            }, 220L)
         }
     }
 
@@ -479,8 +440,10 @@ class YouTubeWebPlayerController(
               window.__mmusicStopped = false;
               window.__mmusicUserPaused = false;
               var didInitialSeek = false;
-              var lastAutoPlayTryMs = 0;
-              var lastVideoTime = -1;
+              var autoPlayAttempts = 0;
+              var hasEverPlayed = false;
+              var lastSentState = -1;
+              var lastSentTimeMs = -1;
               var pauseDebounceTimer = null;
               try {
                 Object.defineProperty(document, 'hidden', { configurable: true, get: function() { return false; } });
@@ -493,6 +456,12 @@ class YouTubeWebPlayerController(
                 (document.head || document.documentElement).appendChild(style);
               } catch (e) {}
 
+              function emitState(code) {
+                if (window.__mmusicStopped || lastSentState === code) return;
+                lastSentState = code;
+                try { $BRIDGE_NAME.onStateChange(code); } catch (e) {}
+              }
+
               function safePlayVideo(v) {
                 if (!v || window.__mmusicStopped || window.__mmusicUserPaused) return;
                 try {
@@ -502,21 +471,7 @@ class YouTubeWebPlayerController(
                   var p = v.play();
                   if (p && typeof p.catch === 'function') {
                     p.catch(function() {
-                      if (window.__mmusicStopped || window.__mmusicUserPaused) return;
-                      try {
-                        v.muted = true;
-                        var p2 = v.play();
-                        if (p2 && typeof p2.then === 'function') {
-                          p2.then(function() {
-                            setTimeout(function() {
-                              if (!window.__mmusicStopped) {
-                                v.muted = false;
-                                v.volume = $vol;
-                              }
-                            }, 250);
-                          }).catch(function() {});
-                        }
-                      } catch (e2) {}
+                      // Do NOT loop mute/unmute retries; wait for explicit user tap if policy blocks autoplay
                     });
                   }
                 } catch (e) {}
@@ -538,11 +493,9 @@ class YouTubeWebPlayerController(
                   if (sv) { sv.muted = true; sv.pause(); }
                   return;
                 }
-                // Dismiss skippable ads & mute banners ONLY (never click play/pause toggle buttons!)
+                // Dismiss skippable ad button only; never click playback or mute toggle buttons
                 var skipAd = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
                 if (skipAd && skipAd.offsetParent !== null) { try { skipAd.click(); } catch(e) {} }
-                var unmuteBtn = document.querySelector('.ytp-unmute, button[aria-label*="Unmute"], .ytm-mute-button');
-                if (unmuteBtn && unmuteBtn.offsetParent !== null) { try { unmuteBtn.click(); } catch(e) {} }
 
                 var v = document.querySelector('video');
                 if (!v) return;
@@ -555,26 +508,29 @@ class YouTubeWebPlayerController(
                   v.volume = $vol;
                   v.addEventListener('playing', function() {
                     if (pauseDebounceTimer) { clearTimeout(pauseDebounceTimer); pauseDebounceTimer = null; }
-                    window.__mmusicUserPaused = false;
-                    $BRIDGE_NAME.onStateChange(1);
+                    hasEverPlayed = true;
+                    emitState(1);
                   });
                   v.addEventListener('pause', function() {
                     if (window.__mmusicStopped) return;
                     if (pauseDebounceTimer) clearTimeout(pauseDebounceTimer);
                     pauseDebounceTimer = setTimeout(function() {
                       if (!window.__mmusicStopped && v.paused) {
-                        $BRIDGE_NAME.onStateChange(2);
+                        emitState(2);
                       }
-                    }, 300);
+                    }, 350);
                   });
                   v.addEventListener('waiting', function() {
-                    if (!window.__mmusicStopped) $BRIDGE_NAME.onStateChange(3);
+                    if (!window.__mmusicStopped) emitState(3);
                   });
                   v.addEventListener('ended', function() {
-                    if (!window.__mmusicStopped) $BRIDGE_NAME.onStateChange(0);
+                    if (!window.__mmusicStopped) emitState(0);
                   });
                   $BRIDGE_NAME.onPlayerReady();
-                  safePlayVideo(v);
+                  if (!window.__mmusicUserPaused && autoPlayAttempts < 1) {
+                    autoPlayAttempts++;
+                    safePlayVideo(v);
+                  }
                 }
 
                 if (!didInitialSeek && $initialSeekSec > 1.0 && v.readyState >= 1) {
@@ -582,24 +538,21 @@ class YouTubeWebPlayerController(
                   try { v.currentTime = $initialSeekSec; } catch(e) {}
                 }
 
-                var now = Date.now();
-                if (v.paused && !v.ended && !window.__mmusicUserPaused && v.readyState >= 1 && (now - lastAutoPlayTryMs) > 1500) {
-                  lastAutoPlayTryMs = now;
+                // Cap automatic start retries to 2 attempts BEFORE first playback only — prevents infinite pause/play loop
+                if (!hasEverPlayed && v.paused && !v.ended && !window.__mmusicUserPaused && v.readyState >= 2 && autoPlayAttempts < 2) {
+                  autoPlayAttempts++;
                   safePlayVideo(v);
                 }
 
                 var cur = isFinite(v.currentTime) ? Math.floor(v.currentTime * 1000) : 0;
                 var dur = isFinite(v.duration) ? Math.floor(v.duration * 1000) : 0;
-                if (!v.paused && cur > 0 && cur !== lastVideoTime) {
-                  lastVideoTime = cur;
-                  if (pauseDebounceTimer) { clearTimeout(pauseDebounceTimer); pauseDebounceTimer = null; }
-                  $BRIDGE_NAME.onStateChange(1);
-                }
-                if (dur > 0 || cur > 0) {
+                if ((dur > 0 || cur > 0) && Math.abs(cur - lastSentTimeMs) >= 400) {
+                  lastSentTimeMs = cur;
                   $BRIDGE_NAME.onTimeUpdate(cur, dur);
                 }
               }
-              setInterval(hookVideo, 600);
+              if (window.__mmusicTimer) clearInterval(window.__mmusicTimer);
+              window.__mmusicTimer = setInterval(hookVideo, 1000);
               hookVideo();
             })();
         """.trimIndent()
@@ -788,19 +741,29 @@ class YouTubeWebPlayerController(
                     1 -> { // PLAYING
                         hasStartedPlayingCurrentLoad = true
                         cancelWatchdog()
-                        lastReportedPlaying = true
-                        listener?.onStateChanged(isPlaying = true, isBuffering = false)
+                        if (!lastReportedPlaying || lastReportedBuffering) {
+                            lastReportedPlaying = true
+                            lastReportedBuffering = false
+                            listener?.onStateChanged(isPlaying = true, isBuffering = false)
+                        }
                     }
                     2 -> { // PAUSED
-                        lastReportedPlaying = false
-                        listener?.onStateChanged(isPlaying = false, isBuffering = false)
+                        if (lastReportedPlaying || lastReportedBuffering) {
+                            lastReportedPlaying = false
+                            lastReportedBuffering = false
+                            listener?.onStateChanged(isPlaying = false, isBuffering = false)
+                        }
                     }
                     3 -> { // BUFFERING
-                        listener?.onStateChanged(isPlaying = lastReportedPlaying, isBuffering = true)
+                        if (!lastReportedBuffering) {
+                            lastReportedBuffering = true
+                            listener?.onStateChanged(isPlaying = lastReportedPlaying, isBuffering = true)
+                        }
                     }
                     0 -> { // ENDED
                         cancelWatchdog()
                         lastReportedPlaying = false
+                        lastReportedBuffering = false
                         listener?.onStateChanged(isPlaying = false, isBuffering = false)
                         listener?.onEnded()
                     }
@@ -855,16 +818,23 @@ class YouTubeWebPlayerController(
                 hw.contains("goldfish") ||
                 hw.contains("cutf") ||
                 hw.contains("qemu") ||
+                hw.contains("virtio") ||
                 model.contains("emulator") ||
                 model.contains("sdk_gphone") ||
                 model.contains("cuttlefish") ||
+                model.contains("aosp") ||
                 product.contains("sdk_gphone") ||
                 product.contains("emulator") ||
                 product.contains("vsoc") ||
+                product.contains("cf_") ||
+                product.contains("aosp_") ||
                 device.contains("vsoc") ||
                 device.contains("generic") ||
+                device.contains("emu") ||
+                device.contains("cuttlefish") ||
                 board.contains("goldfish") ||
                 board.contains("cutf") ||
+                board.contains("virtio") ||
                 (brand.contains("generic") && device.contains("generic"))
         }
     }

@@ -75,7 +75,7 @@ class MediaDownloadManager(
 
         scope.launch {
             val result = runCatching {
-                val stream = repository.resolveMediaStream(
+                val stream = repository.resolveExactDownloadStream(
                     track = track,
                     quality = format.preferredQuality,
                     preferFullVideo = false
@@ -83,6 +83,7 @@ class MediaDownloadManager(
 
                 val targetDir = getMediaDir(DownloadMediaType.AUDIO)
                 val safeBaseName = sanitizeFileName("${track.title} - ${track.artist}")
+                val idTag = track.id.take(6)
                 val uniqueId = "${track.id}_audio_${format.name.lowercase()}"
                 val needsTranscode = format == AudioDownloadFormat.FLAC_LOSSLESS ||
                     format == AudioDownloadFormat.WAV_LOSSLESS
@@ -90,7 +91,7 @@ class MediaDownloadManager(
                 val downloadTarget = if (needsTranscode) {
                     File(context.cacheDir, "${uniqueId}_raw.m4a")
                 } else {
-                    File(targetDir, "${safeBaseName}_${format.badge.replace(" ", "")}.${format.extension}")
+                    File(targetDir, "${safeBaseName}_${idTag}_${format.badge.replace(" ", "")}.${format.extension}")
                 }
 
                 updateProgress(key, 0.1f, "Downloading audio…")
@@ -121,7 +122,7 @@ class MediaDownloadManager(
                 }
 
                 val finalFile = if (needsTranscode) {
-                    val outFile = File(targetDir, "${safeBaseName}.${format.extension}")
+                    val outFile = File(targetDir, "${safeBaseName}_${idTag}.${format.extension}")
                     updateProgress(key, 0.7f, "Encoding ${format.badge} lossless…")
                     val ok = when (format) {
                         AudioDownloadFormat.FLAC_LOSSLESS -> AudioLosslessTranscoder.transcodeToFlac(
@@ -199,20 +200,26 @@ class MediaDownloadManager(
 
         scope.launch {
             val result = runCatching {
-                val stream = repository.resolveMediaStream(
+                val stream = repository.resolveExactDownloadStream(
                     track = track,
                     quality = AudioQuality.HIGH,
                     preferFullVideo = true,
                     maxVideoHeight = quality.maxHeight
                 ).getOrNull()
 
-                val videoCandidates = repository.resolveVideoCandidatesForTrack(
-                    track = track,
-                    preferredVlink = stream?.ambientVideoUrl
-                )
+                // Only look up full-length fallback videos if exact-ID stream failed (never download 30s previews!)
+                val videoCandidates = if (stream == null || !stream.hasFullVideo) {
+                    repository.resolveVideoCandidatesForTrack(
+                        track = track,
+                        preferredVlink = null
+                    ).filter { it.isFullLength }
+                } else {
+                    emptyList()
+                }
 
                 val targetDir = getMediaDir(DownloadMediaType.VIDEO)
                 val safeBaseName = sanitizeFileName("${track.title} - ${track.artist}")
+                val idTag = track.id.take(6)
                 val uniqueId = "${track.id}_video_${quality.name.lowercase()}"
 
                 val finalFile: File
@@ -225,7 +232,7 @@ class MediaDownloadManager(
                     stream != null && !stream.videoUrl.isNullOrBlank() && stream.audioUrl != stream.videoUrl -> {
                         val tempVideo = File(context.cacheDir, "${uniqueId}_v.mp4")
                         val tempAudio = File(context.cacheDir, "${uniqueId}_a.m4a")
-                        val outFile = File(targetDir, "${safeBaseName}_${quality.badge.replace(" ", "")}.mp4")
+                        val outFile = File(targetDir, "${safeBaseName}_${idTag}_${quality.badge.replace(" ", "")}.mp4")
                         val ua = stream.userAgent ?: VideoStreamClient.CHROME_UA
 
                         updateProgress(key, 0.1f, "Downloading ${stream.videoResolutionLabel ?: quality.badge} video…")
@@ -250,7 +257,7 @@ class MediaDownloadManager(
 
                     // Case 2: Direct muxed progressive MP4
                     stream != null && !stream.muxedVideoUrl.isNullOrBlank() -> {
-                        val outFile = File(targetDir, "${safeBaseName}_${quality.badge.replace(" ", "")}.mp4")
+                        val outFile = File(targetDir, "${safeBaseName}_${idTag}_${quality.badge.replace(" ", "")}.mp4")
                         val ua = stream.userAgent ?: VideoStreamClient.CHROME_UA
                         downloadDirectFile(stream.muxedVideoUrl, outFile, ua, null) { p ->
                             updateProgress(key, 0.1f + p * 0.86f, "Downloading video ${(p * 100).toInt()}%")
@@ -263,7 +270,7 @@ class MediaDownloadManager(
 
                     // Case 3: Direct HLS manifest from stream or Dailymotion full-length HD video
                     stream != null && !stream.hlsManifestUrl.isNullOrBlank() -> {
-                        val outFile = File(targetDir, "${safeBaseName}_${quality.badge.replace(" ", "")}.ts")
+                        val outFile = File(targetDir, "${safeBaseName}_${idTag}_${quality.badge.replace(" ", "")}.ts")
                         val ua = stream.userAgent ?: VideoStreamClient.CHROME_UA
                         val ref = if (stream.sourceClient == "DAILYMOTION") "https://www.dailymotion.com/" else null
                         downloadHlsStream(
@@ -281,12 +288,12 @@ class MediaDownloadManager(
                         mime = "video/mp2t"
                     }
 
-                    // Case 4: VideoStreamClient candidates (Dailymotion HLS or iTunes HD .m4v/.mp4)
+                    // Case 4: Full-length verified VideoStreamClient candidates (never 30s preview clips)
                     videoCandidates.isNotEmpty() -> {
                         val best = videoCandidates.first()
                         val ref = if (best.source == "DAILYMOTION") "https://www.dailymotion.com/" else null
                         if (best.isHls) {
-                            val outFile = File(targetDir, "${safeBaseName}_${quality.badge.replace(" ", "")}.ts")
+                            val outFile = File(targetDir, "${safeBaseName}_${idTag}_${quality.badge.replace(" ", "")}.ts")
                             downloadHlsStream(
                                 masterUrl = best.url,
                                 outputFile = outFile,
@@ -301,7 +308,7 @@ class MediaDownloadManager(
                             ext = "ts"
                             mime = "video/mp2t"
                         } else {
-                            val outFile = File(targetDir, "${safeBaseName}_${quality.badge.replace(" ", "")}.mp4")
+                            val outFile = File(targetDir, "${safeBaseName}_${idTag}_${quality.badge.replace(" ", "")}.mp4")
                             downloadDirectFile(best.url, outFile, VideoStreamClient.CHROME_UA, ref) { p ->
                                 updateProgress(key, 0.1f + p * 0.86f, "Downloading video ${(p * 100).toInt()}%")
                             }
@@ -376,6 +383,7 @@ class MediaDownloadManager(
             var copied = 0L
             val buffer = ByteArray(32 * 1024)
 
+            var lastEmitMs = 0L
             FileOutputStream(outputFile).use { fos ->
                 BufferedOutputStream(fos, 64 * 1024).use { bos ->
                     body.byteStream().use { input ->
@@ -385,7 +393,11 @@ class MediaDownloadManager(
                             bos.write(buffer, 0, read)
                             copied += read
                             if (totalBytes > 0L) {
-                                onProgress((copied.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 200L) {
+                                    lastEmitMs = now
+                                    onProgress((copied.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+                                }
                             }
                         }
                     }
@@ -419,6 +431,7 @@ class MediaDownloadManager(
             throw IllegalStateException("No playable HLS segments found")
         }
 
+        var lastHlsEmitMs = 0L
         FileOutputStream(outputFile).use { fos ->
             BufferedOutputStream(fos, 64 * 1024).use { bos ->
                 segmentUrls.forEachIndexed { idx, segUrl ->
@@ -435,7 +448,11 @@ class MediaDownloadManager(
                             }
                         }
                     }
-                    onProgress(((idx + 1).toFloat() / segmentUrls.size.toFloat()).coerceIn(0f, 1f))
+                    val now = System.currentTimeMillis()
+                    if (now - lastHlsEmitMs >= 200L || idx == segmentUrls.lastIndex) {
+                        lastHlsEmitMs = now
+                        onProgress(((idx + 1).toFloat() / segmentUrls.size.toFloat()).coerceIn(0f, 1f))
+                    }
                 }
             }
         }

@@ -102,11 +102,16 @@ class MornyeRegistryClient(
     ): Map<String, HealthCheckResult> = withContext(Dispatchers.IO) {
         val probes = listOf(
             ProviderIds.NEWPIPE_YT to "https://www.youtube.com/generate_204",
+            ProviderIds.LIBRETUBE_PIPED to OpenYouTubeClients.PIPED_INSTANCES_REGISTRY_URL,
+            ProviderIds.INVIDIOUS_YT to OpenYouTubeClients.INVIDIOUS_INSTANCES_REGISTRY_URL,
+            ProviderIds.COBALT_YT to "https://cobalt-api.kwiatekmiki.com/",
+            ProviderIds.HYPERPIPE to "https://hyperpipeapi.onrender.com/",
             ProviderIds.JIOSAAVN to "https://www.jiosaavn.com/api.php?__call=webapi.get&api_version=4&_format=json",
             ProviderIds.MORNYE_HIFI to (customHifiUrl?.trim()?.takeIf { it.startsWith("http") } ?: "https://api.monochrome.tf/"),
             ProviderIds.YOUTUBE_INNERTUBE to "https://music.youtube.com/generate_204",
             ProviderIds.DAILYMOTION to "https://api.dailymotion.com/videos?limit=1",
             ProviderIds.PEERTUBE to "https://sepiasearch.org/api/v1/search/videos?count=1&search=music",
+            ProviderIds.ODYSEE_LBRY to "https://lighthouse.odysee.tv/search?s=music&size=1",
             ProviderIds.VIMEO to "https://vimeo.com/api/oembed.json?url=https://vimeo.com/76979871",
             ProviderIds.NEWPIPE_SC to "https://soundcloud.com/robots.txt",
             ProviderIds.NEWPIPE_BC to "https://bandcamp.com/robots.txt",
@@ -205,7 +210,16 @@ class MornyeRegistryClient(
                 rawCat.contains("lyric", ignoreCase = true) || id.contains("lyric", ignoreCase = true) || id.contains("lrclib", ignoreCase = true) ->
                     ExtensionCategory.LYRICS
                 rawCat.contains("video", ignoreCase = true) ||
-                    mappedProviderId in setOf(ProviderIds.DAILYMOTION, ProviderIds.PEERTUBE, ProviderIds.VIMEO) ->
+                    mappedProviderId in setOf(
+                        ProviderIds.NEWPIPE_YT,
+                        ProviderIds.LIBRETUBE_PIPED,
+                        ProviderIds.INVIDIOUS_YT,
+                        ProviderIds.COBALT_YT,
+                        ProviderIds.DAILYMOTION,
+                        ProviderIds.PEERTUBE,
+                        ProviderIds.ODYSEE_LBRY,
+                        ProviderIds.VIMEO
+                    ) ->
                     ExtensionCategory.VIDEO
                 else -> ExtensionCategory.STREAMING
             }
@@ -297,6 +311,11 @@ class MornyeRegistryClient(
         fun mapExtensionIdToNativeProvider(id: String, name: String): String? {
             val haystack = "$id $name".lowercase()
             return when {
+                "cobalt" in haystack -> ProviderIds.COBALT_YT
+                "hyperpipe" in haystack -> ProviderIds.HYPERPIPE
+                "odysee" in haystack || "lbry" in haystack -> ProviderIds.ODYSEE_LBRY
+                "libretube" in haystack || "piped" in haystack -> ProviderIds.LIBRETUBE_PIPED
+                "invidious" in haystack || "freetube" in haystack -> ProviderIds.INVIDIOUS_YT
                 "jiosaavn" in haystack || "saavn" in haystack -> ProviderIds.JIOSAAVN
                 "tidal" in haystack || "monochrome" in haystack || "hifi" in haystack || "qobuz" in haystack -> ProviderIds.MORNYE_HIFI
                 "youtube" in haystack || "ytmusic" in haystack || "innertube" in haystack || "newpipe" in haystack -> ProviderIds.NEWPIPE_YT
@@ -340,14 +359,49 @@ class MornyeRegistryClient(
                 item(
                     id = ProviderIds.NEWPIPE_YT,
                     name = "NewPipe YouTube Engine",
-                    subtitle = "Native JS deobfuscation for exact audio & HD video streams",
+                    subtitle = "TeamNewPipe native JS deobfuscation for exact audio & HD video",
+                    category = ExtensionCategory.VIDEO,
+                    capabilities = listOf("Audio", "HD Video", "Exact ID")
+                ),
+                item(
+                    id = ProviderIds.LIBRETUBE_PIPED,
+                    name = "LibreTube (Piped API)",
+                    subtitle = "Open-source LibreTube/Piped multi-instance HD HLS & MP4 client",
+                    category = ExtensionCategory.VIDEO,
+                    capabilities = listOf("HD HLS", "Muxed MP4", "Exact ID")
+                ),
+                item(
+                    id = ProviderIds.INVIDIOUS_YT,
+                    name = "Invidious Video Client",
+                    subtitle = "iv-org/invidious health-ranked YouTube proxy & direct HD streams",
+                    category = ExtensionCategory.VIDEO,
+                    capabilities = listOf("Proxy HD", "Exact ID", "Audio")
+                ),
+                item(
+                    id = ProviderIds.COBALT_YT,
+                    name = "Cobalt HD Extractor",
+                    subtitle = "imputnet/cobalt multi-instance direct H.264 MP4 & MP3 resolver",
+                    category = ExtensionCategory.VIDEO,
+                    capabilities = listOf("Direct MP4", "Exact ID", "Audio")
+                ),
+                item(
+                    id = ProviderIds.HYPERPIPE,
+                    name = "Hyperpipe Music Client",
+                    subtitle = "Open-source Hyperpipe/Piped Music audio streaming backend",
+                    category = ExtensionCategory.STREAMING,
+                    capabilities = listOf("Exact ID", "Music Audio")
+                ),
+                item(
+                    id = ProviderIds.YOUTUBE_INNERTUBE,
+                    name = "YouTube InnerTube Multi-Client",
+                    subtitle = "Smart iOS / Android VR / TVHTML5 profile rotation",
                     category = ExtensionCategory.VIDEO,
                     capabilities = listOf("Audio", "HD Video", "Exact ID")
                 ),
                 item(
                     id = ProviderIds.JIOSAAVN,
                     name = "JioSaavn Audio Engine",
-                    subtitle = "Ultra-fast 320 kbps AAC catalog for Indian & global tracks",
+                    subtitle = "Ultra-fast 320 kbps AAC catalog with multi-mirror failover",
                     category = ExtensionCategory.STREAMING,
                     capabilities = listOf("320 kbps AAC", "Instant Start")
                 ),
@@ -359,13 +413,6 @@ class MornyeRegistryClient(
                     capabilities = listOf("FLAC / Hi-Res", "Custom URL")
                 ),
                 item(
-                    id = ProviderIds.YOUTUBE_INNERTUBE,
-                    name = "InnerTube & Open Mirrors",
-                    subtitle = "Smart 3-profile InnerTube + Invidious & Piped failover",
-                    category = ExtensionCategory.VIDEO,
-                    capabilities = listOf("Audio", "HD Video", "Mirrors")
-                ),
-                item(
                     id = ProviderIds.DAILYMOTION,
                     name = "Dailymotion HD Video",
                     subtitle = "Full-length synchronized HLS music video fallback",
@@ -375,9 +422,16 @@ class MornyeRegistryClient(
                 item(
                     id = ProviderIds.PEERTUBE,
                     name = "PeerTube Federation",
-                    subtitle = "Decentralized SepiaSearch HD video & audio streams",
+                    subtitle = "Decentralized SepiaSearch & direct PeerTube HD video streams",
                     category = ExtensionCategory.VIDEO,
                     capabilities = listOf("HLS / MP4", "Decentralized")
+                ),
+                item(
+                    id = ProviderIds.ODYSEE_LBRY,
+                    name = "Odysee / LBRY Video",
+                    subtitle = "OdyseeTeam decentralized CDN MP4 & HLS video/audio resolver",
+                    category = ExtensionCategory.VIDEO,
+                    capabilities = listOf("HD Video", "Decentralized")
                 ),
                 item(
                     id = ProviderIds.VIMEO,
@@ -426,14 +480,64 @@ class MornyeRegistryClient(
 
         val builtInCatalogItems: List<RegistryExtensionItem> = listOf(
             RegistryExtensionItem(
-                id = "youtube-music-native",
-                name = "YouTube Music (NewPipe + InnerTube)",
-                version = "2.4.0",
-                description = "Exact track audio & synchronized HD music videos via compiled NewPipeExtractor & InnerTube.",
-                author = "Mornye Ecosystem",
+                id = "newpipe-extractor-native",
+                name = "NewPipeExtractor (TeamNewPipe)",
+                version = "0.26.0",
+                description = "Exact track audio & synchronized HD music videos via compiled TeamNewPipe/NewPipeExtractor.",
+                author = "TeamNewPipe / Mornye",
                 category = ExtensionCategory.VIDEO,
                 repoName = "Mornye Official Extensions",
                 mappedProviderId = ProviderIds.NEWPIPE_YT
+            ),
+            RegistryExtensionItem(
+                id = "libretube-piped-client",
+                name = "LibreTube (Piped API Client)",
+                version = "2.0.0",
+                description = "Auto-discovers healthy Piped API instances (LibreTube backend) for smooth HLS & MP4 video playback.",
+                author = "LibreTube / TeamPiped",
+                category = ExtensionCategory.VIDEO,
+                repoName = "Mornye Official Extensions",
+                mappedProviderId = ProviderIds.LIBRETUBE_PIPED
+            ),
+            RegistryExtensionItem(
+                id = "invidious-video-client",
+                name = "Invidious YouTube Client",
+                version = "2.1.0",
+                description = "Health-ranked iv-org/invidious instances with automatic local-proxy HD video and audio failover.",
+                author = "iv-org / Community",
+                category = ExtensionCategory.VIDEO,
+                repoName = "Mornye Official Extensions",
+                mappedProviderId = ProviderIds.INVIDIOUS_YT
+            ),
+            RegistryExtensionItem(
+                id = "cobalt-direct-extractor",
+                name = "Cobalt HD Video & Audio",
+                version = "10.0.0",
+                description = "Open-source imputnet/cobalt multi-instance direct H.264 MP4 video & MP3 audio streaming.",
+                author = "imputnet / Community",
+                category = ExtensionCategory.VIDEO,
+                repoName = "Mornye Official Extensions",
+                mappedProviderId = ProviderIds.COBALT_YT
+            ),
+            RegistryExtensionItem(
+                id = "hyperpipe-music-client",
+                name = "Hyperpipe Music Backend",
+                version = "1.5.0",
+                description = "Open-source Hyperpipe/Piped YouTube Music audio stream resolver.",
+                author = "Hyperpipe / Community",
+                category = ExtensionCategory.STREAMING,
+                repoName = "Mornye Official Extensions",
+                mappedProviderId = ProviderIds.HYPERPIPE
+            ),
+            RegistryExtensionItem(
+                id = "odysee-lbry-video",
+                name = "Odysee / LBRY Video Network",
+                version = "1.2.0",
+                description = "Decentralized OdyseeTeam LBRY Lighthouse & CDN MP4/HLS music video streams.",
+                author = "OdyseeTeam / Community",
+                category = ExtensionCategory.VIDEO,
+                repoName = "Mornye Official Extensions",
+                mappedProviderId = ProviderIds.ODYSEE_LBRY
             ),
             RegistryExtensionItem(
                 id = "jiosaavn-hifi",

@@ -131,23 +131,9 @@ fun YMusicApp(
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
-    val selectedCountries by viewModel.selectedCountries.collectAsStateWithLifecycle()
-    val customHifiEndpoint by viewModel.customHifiEndpoint.collectAsStateWithLifecycle()
-    val customQobuzEndpoint by viewModel.customQobuzEndpoint.collectAsStateWithLifecycle()
-    val extensionsState by viewModel.extensionsState.collectAsStateWithLifecycle()
-    val homeState by viewModel.homeState.collectAsStateWithLifecycle()
-    val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+    // Keep root-level state collection minimal so Search typing, download progress ticks,
+    // and Home/Extensions refreshes never recompose the entire Scaffold or NavigationBar.
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
-    val equalizerState by viewModel.equalizerState.collectAsStateWithLifecycle()
-    val favorites by viewModel.favorites.collectAsStateWithLifecycle()
-    val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
-    val history by viewModel.history.collectAsStateWithLifecycle()
-    val playlists by viewModel.playlists.collectAsStateWithLifecycle()
-    val downloads by viewModel.downloads.collectAsStateWithLifecycle()
-    val downloadedTrackIds by viewModel.downloadedTrackIds.collectAsStateWithLifecycle()
-    val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
-    val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     var showNowPlaying by remember { mutableStateOf(false) }
@@ -333,6 +319,10 @@ fun YMusicApp(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         composable<HomeRoute> {
+                            val homeState by viewModel.homeState.collectAsStateWithLifecycle()
+                            val selectedCountries by viewModel.selectedCountries.collectAsStateWithLifecycle()
+                            val history by viewModel.history.collectAsStateWithLifecycle()
+                            val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
                             HomeScreen(
                                 homeState = homeState,
                                 selectedCountries = selectedCountries,
@@ -357,6 +347,9 @@ fun YMusicApp(
                         }
 
                         composable<SearchRoute> {
+                            val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+                            val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
+                            val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
                             SearchScreen(
                                 searchState = searchState,
                                 searchHistory = searchHistory,
@@ -379,11 +372,18 @@ fun YMusicApp(
                         }
 
                         composable<LibraryRoute> {
+                            val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+                            val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+                            val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+                            val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
+                            val history by viewModel.history.collectAsStateWithLifecycle()
+                            val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
+                            val activeDownloadList = remember(activeDownloads) { activeDownloads.values.toList() }
                             LibraryScreen(
                                 favorites = favorites,
                                 playlists = playlists,
                                 downloads = downloads,
-                                activeDownloads = activeDownloads.values.toList(),
+                                activeDownloads = activeDownloadList,
                                 history = history,
                                 currentTrackId = playbackState.currentTrack?.id,
                                 favoriteIds = favoriteIds,
@@ -411,6 +411,9 @@ fun YMusicApp(
                         }
 
                         composable<ExtensionsRoute> {
+                            val extensionsState by viewModel.extensionsState.collectAsStateWithLifecycle()
+                            val customHifiEndpoint by viewModel.customHifiEndpoint.collectAsStateWithLifecycle()
+                            val customQobuzEndpoint by viewModel.customQobuzEndpoint.collectAsStateWithLifecycle()
                             ExtensionsScreen(
                                 uiState = extensionsState,
                                 customHifiEndpoint = customHifiEndpoint,
@@ -428,6 +431,11 @@ fun YMusicApp(
                         }
 
                         composable<SettingsRoute> {
+                            val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+                            val selectedCountries by viewModel.selectedCountries.collectAsStateWithLifecycle()
+                            val equalizerState by viewModel.equalizerState.collectAsStateWithLifecycle()
+                            val customHifiEndpoint by viewModel.customHifiEndpoint.collectAsStateWithLifecycle()
+                            val customQobuzEndpoint by viewModel.customQobuzEndpoint.collectAsStateWithLifecycle()
                             SettingsScreen(
                                 themeMode = themeMode,
                                 selectedCountries = selectedCountries,
@@ -476,6 +484,9 @@ fun YMusicApp(
             enter = slideInVertically(animationSpec = smoothSheetSpring) { it } + fadeIn(tween(200)),
             exit = slideOutVertically(animationSpec = smoothSheetSpring) { it } + fadeOut(tween(180))
         ) {
+            val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
+            val downloadedTrackIds by viewModel.downloadedTrackIds.collectAsStateWithLifecycle()
+            val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
             val currentTrack = playbackState.currentTrack
             val isCurrentDownloading = currentTrack != null &&
                 activeDownloads.values.any { it.track.id == currentTrack.id }
@@ -514,6 +525,7 @@ fun YMusicApp(
     }
 
     if (showEqualizerSheet) {
+        val equalizerState by viewModel.equalizerState.collectAsStateWithLifecycle()
         EqualizerBottomSheet(
             eqState = equalizerState,
             bandLabels = viewModel.playbackManager.equalizerEngine.bandLabels,
@@ -531,6 +543,7 @@ fun YMusicApp(
     }
 
     if (showCountrySheet) {
+        val selectedCountries by viewModel.selectedCountries.collectAsStateWithLifecycle()
         CountryPickerBottomSheet(
             selectedCountries = selectedCountries,
             onToggleCountry = viewModel::toggleCountry,
@@ -540,6 +553,7 @@ fun YMusicApp(
     }
 
     trackMenuContext?.let { ctx ->
+        val favoriteIds by viewModel.favoriteIds.collectAsStateWithLifecycle()
         TrackOptionsBottomSheet(
             track = ctx.track,
             isFavorite = ctx.track.id in favoriteIds,
@@ -562,9 +576,14 @@ fun YMusicApp(
     }
 
     trackForDownloadSheet?.let { track ->
+        val downloads by viewModel.downloads.collectAsStateWithLifecycle()
+        val activeDownloads by viewModel.activeDownloads.collectAsStateWithLifecycle()
+        val matchingDownloads = remember(downloads, track.id) {
+            downloads.filter { it.trackId == track.id }
+        }
         DownloadBottomSheet(
             track = track,
-            existingDownloads = downloads.filter { it.trackId == track.id },
+            existingDownloads = matchingDownloads,
             activeDownloads = activeDownloads,
             initialTabIsVideo = playbackState.playbackMode == PlaybackMode.VIDEO || track.isVideo,
             onDismiss = { trackForDownloadSheet = null },
@@ -574,6 +593,7 @@ fun YMusicApp(
     }
 
     trackForPlaylistDialog?.let { track ->
+        val playlists by viewModel.playlists.collectAsStateWithLifecycle()
         AddToPlaylistDialog(
             track = track,
             playlists = playlists,

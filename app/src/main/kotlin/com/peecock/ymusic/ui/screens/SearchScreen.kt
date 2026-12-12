@@ -27,11 +27,13 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NorthWest
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -486,6 +488,93 @@ fun SearchScreen(
                             onFavoriteClick = { onToggleFavorite(track) },
                             onMoreClick = { onTrackOptions(track) }
                         )
+                    }
+
+                    if (searchState.isLoadingRelated || searchState.relatedResults.isNotEmpty()) {
+                        item(key = "related_divider") {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp)
+                            )
+                        }
+                        item(key = "related_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 6.dp, bottom = 6.dp)
+                                    .testTag("search_related_header"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Related Songs",
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                    if (!searchState.relatedSeedTitle.isNullOrBlank()) {
+                                        Text(
+                                            text = "Similar to ${searchState.relatedSeedTitle}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                if (searchState.relatedResults.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = {
+                                            val first = searchState.relatedResults.first()
+                                            onPlayTrack(first, searchState.relatedResults)
+                                        },
+                                        modifier = Modifier.testTag("search_related_play_all")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(stringResource(R.string.play_all))
+                                    }
+                                }
+                            }
+                        }
+
+                        if (searchState.isLoadingRelated && searchState.relatedResults.isEmpty()) {
+                            item(key = "related_loading") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Text(
+                                        text = "Finding related songs…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        } else {
+                            items(searchState.relatedResults, key = { "rel_${it.id}" }) { relatedTrack ->
+                                TrackListRow(
+                                    track = relatedTrack,
+                                    isCurrentTrack = relatedTrack.id == currentTrackId,
+                                    isFavorite = relatedTrack.id in favoriteIds,
+                                    onClick = { onPlayTrack(relatedTrack, searchState.relatedResults) },
+                                    onFavoriteClick = { onToggleFavorite(relatedTrack) },
+                                    onMoreClick = { onTrackOptions(relatedTrack) }
+                                )
+                            }
+                        }
                     }
                 }
             }

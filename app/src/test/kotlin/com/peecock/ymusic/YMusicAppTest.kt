@@ -12,11 +12,14 @@ import com.peecock.ymusic.data.model.SearchFilter
 import com.peecock.ymusic.data.model.ThemeMode
 import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.data.model.VideoDownloadQuality
+import com.peecock.ymusic.data.remote.GitHubMediaClients
 import com.peecock.ymusic.data.remote.JioSaavnClient
 import com.peecock.ymusic.data.remote.LyricsClient
+import com.peecock.ymusic.data.remote.MediaUrlValidator
 import com.peecock.ymusic.data.remote.MornyeProvidersClient
 import com.peecock.ymusic.data.remote.MornyeRegistryClient
 import com.peecock.ymusic.data.remote.NewPipeStreamClient
+import com.peecock.ymusic.data.remote.OpenYouTubeClients
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
 import kotlinx.serialization.json.Json
@@ -468,5 +471,269 @@ class YMusicAppTest {
         )
         assertTrue(compactRanked.isNotEmpty())
         assertEquals("tgt33333333", compactRanked.first().id)
+    }
+
+    @Test
+    fun strictDownloadMatchingRejectsMovieTitleAndLanguageMismatches() {
+        // A different song whose title only contains the movie/album name must be rejected
+        val differentSongSameAlbum = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Crimson Dawn - Silver Horizon",
+            cleanTargetTitle = "Crimson Dawn - Silver Horizon",
+            cleanTargetArtist = "Aurora Ensemble",
+            candidateTitle = "Silver Horizon",
+            candidateArtistOrMeta = "Aurora Ensemble",
+            expectedDurationMs = 240_000L,
+            candidateDurationSec = 238
+        )
+        assertEquals(null, differentSongSameAlbum)
+
+        // Language mismatch (e.g., Telugu requested vs Tamil candidate) must be rejected
+        val wrongLanguage = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Starlight Serenade (Telugu)",
+            cleanTargetTitle = "Starlight Serenade",
+            cleanTargetArtist = "Aurora Ensemble",
+            candidateTitle = "Starlight Serenade (Tamil)",
+            candidateArtistOrMeta = "Aurora Ensemble - Tamil",
+            expectedDurationMs = 240_000L,
+            candidateDurationSec = 240
+        )
+        assertEquals(null, wrongLanguage)
+
+        // Exact same song and matching language passes cleanly
+        val exactSameLanguage = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Starlight Serenade (Telugu)",
+            cleanTargetTitle = "Starlight Serenade",
+            cleanTargetArtist = "Aurora Ensemble",
+            candidateTitle = "Starlight Serenade (Telugu)",
+            candidateArtistOrMeta = "Aurora Ensemble - Telugu",
+            expectedDurationMs = 240_000L,
+            candidateDurationSec = 241
+        )
+        assertNotNull(exactSameLanguage)
+    }
+
+    @Test
+    fun libreTubePipedAndInvidiousClientParsersWorkCorrectly() {
+        val pipedInstancesJson = """
+            [
+              {"name": "Private Coffee", "api_url": "https://api.piped.private.coffee", "up_to_date": true},
+              {"name": "Stale Node", "api_url": "https://stale.example.com", "up_to_date": false}
+            ]
+        """.trimIndent()
+        val parsedPipedInstances = OpenYouTubeClients.parsePipedInstancesJson(pipedInstancesJson)
+        assertEquals(listOf("https://api.piped.private.coffee"), parsedPipedInstances)
+
+        val pipedStreamJson = """
+            {
+              "hls": "https://pipedproxy.example.com/manifest/hls/master.m3u8",
+              "audioStreams": [
+                {"url": "https://pipedproxy.example.com/audio_128.m4a", "bitrate": 128000, "mimeType": "audio/mp4"}
+              ],
+              "videoStreams": [
+                {"url": "https://pipedproxy.example.com/muxed_720.mp4", "height": 720, "bitrate": 1500000, "videoOnly": false, "mimeType": "video/mp4", "codec": "avc1"},
+                {"url": "https://pipedproxy.example.com/video_1080.mp4", "height": 1080, "bitrate": 3200000, "videoOnly": true, "mimeType": "video/mp4", "codec": "avc1"}
+              ]
+            }
+        """.trimIndent()
+        val pipedStream = OpenYouTubeClients.parsePipedStreamJson(pipedStreamJson)
+        assertNotNull(pipedStream)
+        assertEquals("LIBRETUBE_PIPED", pipedStream?.sourceClient)
+        assertEquals("https://pipedproxy.example.com/manifest/hls/master.m3u8", pipedStream?.hlsManifestUrl)
+        assertEquals("https://pipedproxy.example.com/muxed_720.mp4", pipedStream?.muxedVideoUrl)
+        assertTrue(pipedStream?.hasFullVideo == true)
+
+        val invidiousInstancesJson = """
+            [
+              ["inv.nadeko.net", {"type": "https", "uri": "https://inv.nadeko.net", "api": true}],
+              ["noapi.example.com", {"type": "https", "uri": "https://noapi.example.com", "api": false}]
+            ]
+        """.trimIndent()
+        val parsedInvInstances = OpenYouTubeClients.parseInvidiousInstancesJson(invidiousInstancesJson)
+        assertEquals(listOf("https://inv.nadeko.net"), parsedInvInstances)
+
+        val invidiousVideoJson = """
+            {
+              "formatStreams": [
+                {"url": "/latest_version?id=abc12345678&itag=22&local=true", "resolution": "720p", "type": "video/mp4", "bitrate": "1400000"}
+              ],
+              "adaptiveFormats": [
+                {"url": "/latest_version?id=abc12345678&itag=140&local=true", "type": "audio/mp4", "bitrate": "129000"}
+              ]
+            }
+        """.trimIndent()
+        val invStream = OpenYouTubeClients.parseInvidiousVideoJson(invidiousVideoJson, "https://inv.nadeko.net")
+        assertNotNull(invStream)
+        assertEquals("INVIDIOUS_YT", invStream?.sourceClient)
+        assertEquals(
+            "https://inv.nadeko.net/latest_version?id=abc12345678&itag=22&local=true",
+            invStream?.muxedVideoUrl
+        )
+        assertEquals(
+            "https://inv.nadeko.net/latest_version?id=abc12345678&itag=140&local=true",
+            invStream?.audioUrl
+        )
+        assertTrue(invStream?.hasFullVideo == true)
+    }
+
+    @Test
+    fun cobaltHyperpipeOdyseeParsersAndNewPipeUaAlignmentWorkCorrectly() {
+        val cobaltVideoJson = """{"status":"tunnel","url":"https://cobalt.example.com/tunnel/video_720.mp4"}"""
+        val cobaltVideo = GitHubMediaClients.parseCobaltResponseJson(cobaltVideoJson, preferFullVideo = true, qualityLabel = "720p")
+        assertNotNull(cobaltVideo)
+        assertEquals("COBALT_YT", cobaltVideo?.sourceClient)
+        assertEquals("https://cobalt.example.com/tunnel/video_720.mp4", cobaltVideo?.muxedVideoUrl)
+        assertTrue(cobaltVideo?.hasFullVideo == true)
+
+        val cobaltErr = GitHubMediaClients.parseCobaltResponseJson("""{"status":"error"}""", preferFullVideo = false)
+        assertEquals(null, cobaltErr)
+
+        val hyperpipeJson = """
+            {
+              "audioStreams": [
+                {"url": "https://hp.example.com/stream_160.m4a", "bitrate": 160000, "mimeType": "audio/mp4"}
+              ]
+            }
+        """.trimIndent()
+        val hpStream = GitHubMediaClients.parseHyperpipeStreamJson(hyperpipeJson)
+        assertNotNull(hpStream)
+        assertEquals("HYPERPIPE", hpStream?.sourceClient)
+        assertEquals("https://hp.example.com/stream_160.m4a", hpStream?.audioUrl)
+
+        val odyseeSearchJson = """
+            [
+              {"name": "starlight-melody", "claimId": "abcdef123456", "title": "Starlight Melody (Official Video)", "channel": "Aurora Ensemble", "duration": 235}
+            ]
+        """.trimIndent()
+        val claims = GitHubMediaClients.parseOdyseeSearchClaims(
+            rawJson = odyseeSearchJson,
+            rawTargetTitle = "Starlight Melody Full Video Song",
+            cleanTargetTitle = JioSaavnClient.cleanTrackTitle("Starlight Melody Full Video Song"),
+            cleanTargetArtist = "Aurora Ensemble",
+            expectedDurationMs = 235_000L
+        )
+        assertEquals(listOf("lbry://starlight-melody#abcdef123456"), claims)
+        assertEquals(
+            "https://cdn.odysee.example/v6/streams/starlight.mp4",
+            GitHubMediaClients.parseOdyseeRpcStreamUrl("""{"result":{"streaming_url":"https://cdn.odysee.example/v6/streams/starlight.mp4"}}""")
+        )
+
+        // Verify NewPipe UA aligns with stream URL client parameter
+        assertEquals(
+            NewPipeStreamClient.ANDROID_CLIENT_UA,
+            NewPipeStreamClient.resolveUserAgentForStreamUrl("https://rr1.googlevideo.com/videoplayback?c=ANDROID&itag=140")
+        )
+        assertEquals(
+            NewPipeStreamClient.IOS_CLIENT_UA,
+            NewPipeStreamClient.resolveUserAgentForStreamUrl("https://rr1.googlevideo.com/videoplayback?c=IOS&itag=22")
+        )
+        assertEquals(
+            "Starlight Melody",
+            JioSaavnClient.cleanTrackTitle("Starlight Melody Full Video Song | 4K")
+        )
+    }
+
+    @Test
+    fun mediaValidatorRejectsHtmlErrorsAndUploaderChannelTitlesMatchCleanly() {
+        // HTML / JSON / plain-text 200 OK proxy error pages MUST be rejected
+        assertFalse(MediaUrlValidator.isPlayableMediaContentType("text/html; charset=utf-8"))
+        assertFalse(MediaUrlValidator.isPlayableMediaContentType("application/json"))
+        assertFalse(MediaUrlValidator.isPlayableMediaContentType("text/plain"))
+        assertFalse(MediaUrlValidator.isPlayableHlsManifest("text/html", "<html><body>Blocked</body></html>"))
+
+        // Real audio, video, binary octet-stream, and #EXTM3U HLS MUST pass
+        assertTrue(MediaUrlValidator.isPlayableMediaContentType("video/mp4"))
+        assertTrue(MediaUrlValidator.isPlayableMediaContentType("audio/mp4"))
+        assertTrue(MediaUrlValidator.isPlayableMediaContentType("application/octet-stream"))
+        assertTrue(MediaUrlValidator.isPlayableHlsManifest("application/vnd.apple.mpegurl", "#EXTM3U\n#EXT-X-VERSION:3"))
+
+        // YouTube uploader channels (Pictures / Videos / Media / TV) must be treated as generic labels
+        assertTrue(JioSaavnClient.isGenericLabel("SilverLine Pictures"))
+        assertTrue(JioSaavnClient.isGenericLabel("Galaxy Videos"))
+        assertFalse(JioSaavnClient.isGenericLabel("Aurora Ensemble"))
+
+        // Mid-title YouTube upload suffixes must be stripped so catalog audio/video engines match
+        val cleaned = JioSaavnClient.cleanTrackTitle("MIDNIGHT ECHOES VIDEO SONG - SILVER HORIZON - 4K")
+        assertEquals("MIDNIGHT ECHOES", cleaned)
+        val matched = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "MIDNIGHT ECHOES VIDEO SONG - SILVER HORIZON - 4K",
+            cleanTargetTitle = cleaned,
+            cleanTargetArtist = "SilverLine Pictures",
+            candidateTitle = "Midnight Echoes",
+            candidateArtistOrMeta = "Lead Vocalist",
+            expectedDurationMs = 248_000L,
+            candidateDurationSec = 245
+        )
+        assertNotNull(matched)
+    }
+
+    @Test
+    fun transliterationAndOdyseeResolveMatchingWorksReliably() {
+        // Transliterated Indian spelling variants must match while unrelated words stay rejected
+        assertTrue(JioSaavnClient.tokensMatch("andamaina", "andamanani"))
+        assertTrue(JioSaavnClient.tokensMatch("maramanishi", "maramanasi"))
+        assertFalse(JioSaavnClient.tokensMatch("premarani", "premakatha"))
+        assertFalse(JioSaavnClient.tokensMatch("andamaina", "andagadu"))
+
+        // Full-title match with transliteration variant passes cleanly
+        val translitScore = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Andamaina Premarani Full Video Song",
+            cleanTargetTitle = "Andamaina Premarani",
+            cleanTargetArtist = "Aditya Music",
+            candidateTitle = "Andamanani Premarani",
+            candidateArtistOrMeta = "S.P. Balasubrahmanyam, Udit Narayan",
+            expectedDurationMs = 306_000L,
+            candidateDurationSec = 288
+        )
+        assertNotNull(translitScore)
+
+        // Exact title match tolerates theatrical video edit vs full album track duration difference
+        val videoVsAlbumScore = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "O MARAMANISHI VIDEO SONG - ROBO",
+            cleanTargetTitle = "O MARAMANISHI",
+            cleanTargetArtist = "ShivGanga Pictures",
+            candidateTitle = "O Maramanishi",
+            candidateArtistOrMeta = "S.P. Balasubrahmanyam, Srinivas",
+            expectedDurationMs = 248_000L,
+            candidateDurationSec = 370
+        )
+        assertNotNull(videoVsAlbumScore)
+
+        // Official video titles embedding the artist name must not fail candidate precision
+        val artistEmbeddedVideo = JioSaavnClient.scoreTrackMatch(
+            rawTargetTitle = "Shape of You (Official Music Video)",
+            cleanTargetTitle = "Shape of You",
+            cleanTargetArtist = "Ed Sheeran",
+            candidateTitle = "Ed Sheeran - Shape of You [Official Video]",
+            candidateArtistOrMeta = "Ed Sheeran - Shape of You [Official Video]",
+            expectedDurationMs = 263_000L,
+            candidateDurationSec = 263
+        )
+        assertNotNull(artistEmbeddedVideo)
+
+        // Odysee batch LBRY resolve RPC parsing extracts real title/channel/duration cleanly
+        val odyseeResolveJson = """
+            {
+              "result": {
+                "lbry://Shape-Of-You#abc123": {
+                  "canonical_url": "lbry://@music#1/Shape-Of-You#a",
+                  "value": {
+                    "title": "Ed Sheeran - Shape of You (Official Video)",
+                    "video": {"duration": 263}
+                  },
+                  "signing_channel": {
+                    "value": {"title": "Ed Sheeran"}
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val resolvedClaims = GitHubMediaClients.parseOdyseeResolvedClaims(
+            rawJson = odyseeResolveJson,
+            rawTargetTitle = "Shape of You",
+            cleanTargetTitle = "Shape of You",
+            cleanTargetArtist = "Ed Sheeran",
+            expectedDurationMs = 263_000L
+        )
+        assertEquals(listOf("lbry://@music#1/Shape-Of-You#a"), resolvedClaims)
     }
 }

@@ -62,6 +62,43 @@ class AlternativeSourcesClient {
 
     private val soundCloudMutex = Mutex()
 
+    @Volatile
+    private var cachedAudiusHosts: List<String> = AUDIUS_HOSTS
+
+    @Volatile
+    private var audiusHostsFetchedAtMs: Long = 0L
+
+    private val audiusMutex = Mutex()
+
+    private suspend fun getActiveAudiusHosts(): List<String> {
+        val now = System.currentTimeMillis()
+        if (now - audiusHostsFetchedAtMs < 30L * 60L * 1000L && cachedAudiusHosts.isNotEmpty()) {
+            return cachedAudiusHosts
+        }
+        return audiusMutex.withLock {
+            if (System.currentTimeMillis() - audiusHostsFetchedAtMs < 30L * 60L * 1000L) {
+                return@withLock cachedAudiusHosts
+            }
+            val discovered = runCatching {
+                withTimeoutOrNull(1_600L) {
+                    val resp = httpClient.get("https://api.audius.co") {
+                        header("User-Agent", VideoStreamClient.CHROME_UA)
+                    }
+                    if (!resp.status.isSuccess()) return@withTimeoutOrNull emptyList()
+                    val root = json.parseToJsonElement(resp.bodyAsText()).jsonObject
+                    root["data"]?.jsonArray.orEmpty().mapNotNull { elem ->
+                        elem.jsonPrimitive.contentOrNull?.trim()?.trimEnd('/')
+                            ?.takeIf { it.startsWith("https://") }
+                    }.take(5)
+                }
+            }.getOrNull().orEmpty()
+            val merged = (discovered + AUDIUS_HOSTS).distinct()
+            cachedAudiusHosts = merged
+            audiusHostsFetchedAtMs = System.currentTimeMillis()
+            merged
+        }
+    }
+
     suspend fun resolveAudiusAudio(
         title: String,
         artist: String,
@@ -77,9 +114,10 @@ class AlternativeSourcesClient {
             cleanTitle
         }
 
-        for (host in AUDIUS_HOSTS) {
+        val hosts = getActiveAudiusHosts().take(4)
+        for (host in hosts) {
             val response = runCatching {
-                withTimeoutOrNull(2_400L) {
+                withTimeoutOrNull(2_000L) {
                     httpClient.get("$host/v1/tracks/search") {
                         parameter("query", query)
                         parameter("app_name", "MohiMusic")
@@ -234,28 +272,46 @@ class AlternativeSourcesClient {
             cleanTitle
         }
 
-        val response = runCatching {
-            withTimeoutOrNull(2_800L) {
-                httpClient.get("https://sepiasearch.org/api/v1/search/videos") {
-                    parameter("search", query)
-                    parameter("count", "6")
-                    parameter("nsfw", "false")
-                    header("User-Agent", VideoStreamClient.CHROME_UA)
+        val searchEndpoints = listOf(
+            "https://sepiasearch.org/api/v1/search/videos" to null,
+            "https://peertube.tv/api/v1/search/videos" to "peertube.tv",
+            "https://tilvids.com/api/v1/search/videos" to "tilvids.com",
+            "https://framatube.org/api/v1/search/videos" to "framatube.org"
+        )
+
+        var data: JsonArray? = null
+        var fallbackHost: String? = null
+        for ((endpoint, defaultHost) in searchEndpoints) {
+            val response = runCatching {
+                withTimeoutOrNull(2_200L) {
+                    httpClient.get(endpoint) {
+                        parameter("search", query)
+                        parameter("count", "12")
+                        parameter("nsfw", "false")
+                        header("User-Agent", VideoStreamClient.CHROME_UA)
+                    }
                 }
+            }.getOrNull() ?: continue
+
+            if (!response.status.isSuccess()) continue
+            val root = runCatching {
+                json.parseToJsonElement(response.bodyAsText()).jsonObject
+            }.getOrNull() ?: continue
+            val arr = root["data"]?.jsonArray
+            if (arr != null && arr.isNotEmpty()) {
+                data = arr
+                fallbackHost = defaultHost
+                break
             }
-        }.getOrNull() ?: return@withContext null
+        }
+        val items = data ?: return@withContext null
 
-        if (!response.status.isSuccess()) return@withContext null
-        val root = runCatching {
-            json.parseToJsonElement(response.bodyAsText()).jsonObject
-        }.getOrNull() ?: return@withContext null
-        val data = root["data"]?.jsonArray ?: return@withContext null
-
-        val scored = data.mapNotNull { elem ->
+        val scored = items.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
             val uuid = obj["uuid"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             val host = obj["account"]?.jsonObject?.get("host")?.jsonPrimitive?.contentOrNull
                 ?: obj["channel"]?.jsonObject?.get("host")?.jsonPrimitive?.contentOrNull
+                ?: fallbackHost
                 ?: return@mapNotNull null
             val candTitle = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
             val candChannel = obj["channel"]?.jsonObject?.get("displayName")?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -440,7 +496,8 @@ class AlternativeSourcesClient {
             val html = runCatching {
                 withTimeoutOrNull(2_400L) {
                     httpClient.get("https://soundcloud.com") {
-                        header("User-Agent", VideoStreamClient.CHROME_UA)
+                        header("User-Agent", DESKTOP_CHROME_UA)
+                        header("Accept", "text/html,application/xhtml+xml")
                     }.bodyAsText()
                 }
             }.getOrNull() ?: return@withLock null
@@ -448,20 +505,23 @@ class AlternativeSourcesClient {
             val scriptUrls = Regex("https://a-v2\\.sndcdn\\.com/assets/[0-9a-zA-Z\\-]+\\.js")
                 .findAll(html)
                 .map { it.value }
+                .distinct()
                 .toList()
-                .takeLast(4)
+                .takeLast(8)
                 .reversed()
 
-            val clientIdRegex = Regex("client_id\\s*[:=]\\s*\"([a-zA-Z0-9]{24,40})\"")
+            val clientIdQuotedRegex = Regex("client_id\\s*[:=]\\s*\"([a-zA-Z0-9]{24,40})\"")
+            val clientIdParamRegex = Regex("client_id=([a-zA-Z0-9]{24,40})")
             for (scriptUrl in scriptUrls) {
                 val jsText = runCatching {
                     withTimeoutOrNull(2_000L) {
                         httpClient.get(scriptUrl) {
-                            header("User-Agent", VideoStreamClient.CHROME_UA)
+                            header("User-Agent", DESKTOP_CHROME_UA)
                         }.bodyAsText()
                     }
                 }.getOrNull() ?: continue
-                val found = clientIdRegex.find(jsText)?.groupValues?.getOrNull(1)
+                val found = clientIdQuotedRegex.find(jsText)?.groupValues?.getOrNull(1)
+                    ?: clientIdParamRegex.find(jsText)?.groupValues?.getOrNull(1)
                 if (!found.isNullOrBlank()) {
                     cachedSoundCloudClientId = found
                     soundCloudClientIdFetchedAtMs = System.currentTimeMillis()
@@ -521,19 +581,21 @@ class AlternativeSourcesClient {
                     val resp = httpClient.get(url) {
                         header("User-Agent", VideoStreamClient.CHROME_UA)
                     }
-                    resp.status.value in 200..299
+                    resp.status.value in 200..299 &&
+                        MediaUrlValidator.isPlayableHlsManifest(resp.headers["Content-Type"], resp.bodyAsText())
                 } else {
                     val rangeResp = httpClient.get(url) {
                         header("User-Agent", VideoStreamClient.CHROME_UA)
                         header("Range", "bytes=0-1")
                     }
                     if (rangeResp.status.value in 200..299) {
-                        true
+                        MediaUrlValidator.isPlayableMediaContentType(rangeResp.headers["Content-Type"])
                     } else if (rangeResp.status.value == 405 || rangeResp.status.value == 416) {
                         val headResp = httpClient.head(url) {
                             header("User-Agent", VideoStreamClient.CHROME_UA)
                         }
-                        headResp.status.value in 200..299
+                        headResp.status.value in 200..299 &&
+                            MediaUrlValidator.isPlayableMediaContentType(headResp.headers["Content-Type"])
                     } else {
                         false
                     }
@@ -543,11 +605,14 @@ class AlternativeSourcesClient {
     }
 
     companion object {
+        private const val DESKTOP_CHROME_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+
         private val AUDIUS_HOSTS = listOf(
+            "https://api.audius.co",
             "https://discoveryprovider.audius.co",
             "https://discoveryprovider2.audius.co",
-            "https://discoveryprovider3.audius.co",
-            "https://audius-discovery-1.cultur3stake.com"
+            "https://discoveryprovider3.audius.co"
         )
     }
 }
