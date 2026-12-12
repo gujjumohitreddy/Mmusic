@@ -21,10 +21,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -44,6 +48,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.peecock.ymusic.R
@@ -52,6 +57,18 @@ import com.peecock.ymusic.data.model.Track
 import com.peecock.ymusic.ui.components.TrackListRow
 import com.peecock.ymusic.ui.viewmodel.SearchUiState
 
+private val QUICK_EXPLORE_TOPICS = listOf(
+    "Bollywood Hits",
+    "Telugu Songs",
+    "Tamil Hits",
+    "Punjabi Beats",
+    "Lofi Chill",
+    "Romantic Melodies",
+    "Workout Energy",
+    "Global Pop"
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
     searchState: SearchUiState,
@@ -89,7 +106,9 @@ fun SearchScreen(
             placeholder = {
                 Text(
                     text = stringResource(R.string.search_hint),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             },
             leadingIcon = {
@@ -101,14 +120,29 @@ fun SearchScreen(
             },
             trailingIcon = {
                 if (searchState.query.isNotEmpty()) {
-                    IconButton(
-                        onClick = { onQueryChange("") },
-                        modifier = Modifier.testTag("search_clear_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = stringResource(R.string.cd_clear_search)
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { onQueryChange("") },
+                            modifier = Modifier.testTag("search_clear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.cd_clear_search)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                keyboardController?.hide()
+                                onSubmitSearch(null)
+                            },
+                            modifier = Modifier.testTag("search_submit_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = stringResource(R.string.search),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             },
@@ -169,7 +203,15 @@ fun SearchScreen(
                         .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = "Searching songs & music videos…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
@@ -178,7 +220,82 @@ fun SearchScreen(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(bottom = bottomContentPadding + 16.dp)
                 ) {
-                    if (searchHistory.isNotEmpty()) {
+                    // Live autocomplete suggestions while typing
+                    if (searchState.query.isNotBlank() && searchState.suggestions.isNotEmpty()) {
+                        item(key = "suggestions_header") {
+                            Text(
+                                text = "Suggestions",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
+                            )
+                        }
+                        items(searchState.suggestions, key = { "sug_$it" }) { suggestion ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        keyboardController?.hide()
+                                        onSubmitSearch(suggestion)
+                                    }
+                                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                                    .testTag("search_suggestion_row"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(14.dp))
+                                Text(
+                                    text = suggestion,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.NorthWest,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    } else if (searchState.query.isNotBlank()) {
+                        item(key = "search_direct_action") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        keyboardController?.hide()
+                                        onSubmitSearch(searchState.query)
+                                    }
+                                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(14.dp))
+                                Text(
+                                    text = "Search for \"${searchState.query.trim()}\"",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    if (searchHistory.isNotEmpty() && searchState.query.isBlank()) {
                         item(key = "history_header") {
                             Row(
                                 modifier = Modifier
@@ -230,21 +347,54 @@ fun SearchScreen(
                                 }
                             }
                         }
-                    } else {
+                    }
+
+                    if (searchState.query.isBlank()) {
+                        item(key = "quick_explore") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 14.dp)
+                            ) {
+                                Text(
+                                    text = "Quick Explore",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    QUICK_EXPLORE_TOPICS.forEach { topic ->
+                                        AssistChip(
+                                            onClick = {
+                                                keyboardController?.hide()
+                                                onSubmitSearch(topic)
+                                            },
+                                            label = { Text(topic) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (searchHistory.isEmpty() && searchState.query.isBlank()) {
                         item(key = "empty_prompt") {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 36.dp, vertical = 64.dp),
+                                    .padding(horizontal = 36.dp, vertical = 28.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.MusicNote,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
-                                    modifier = Modifier.size(48.dp)
+                                    modifier = Modifier.size(44.dp)
                                 )
-                                Spacer(modifier = Modifier.height(14.dp))
+                                Spacer(modifier = Modifier.height(12.dp))
                                 Text(
                                     text = stringResource(R.string.search_prompt_title),
                                     style = MaterialTheme.typography.titleLarge,
@@ -319,6 +469,14 @@ fun SearchScreen(
                         bottom = bottomContentPadding + 16.dp
                     )
                 ) {
+                    item(key = "results_count") {
+                        Text(
+                            text = "${searchState.results.size} results",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
                     items(searchState.results, key = { "res_${it.id}" }) { track ->
                         TrackListRow(
                             track = track,

@@ -2,6 +2,8 @@ package com.peecock.ymusic.data.remote
 
 import com.peecock.ymusic.data.model.AudioQuality
 import com.peecock.ymusic.data.model.ResolvedMediaStream
+import com.peecock.ymusic.data.model.SearchFilter
+import com.peecock.ymusic.data.model.Track
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -181,6 +183,104 @@ class NewPipeStreamClient(
             artist = artist,
             expectedDurationMs = expectedDurationMs
         )
+    }
+
+    /**
+     * Native NewPipeExtractor YouTube / YouTube Music search.
+     * Uses TeamNewPipe's maintained YouTube search parser so queries always return accurate,
+     * up-to-date songs and music videos even if InnerTube client versions drift.
+     */
+    suspend fun searchYouTube(
+        query: String,
+        filter: SearchFilter = SearchFilter.SONGS,
+        maxResults: Int = 25
+    ): List<Track> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+        ensureInitialized()
+
+        val primaryFilter = when (filter) {
+            SearchFilter.SONGS -> listOf("music_songs")
+            SearchFilter.VIDEOS -> listOf("music_videos")
+            SearchFilter.ALL -> listOf("videos")
+        }
+
+        val primaryTracks = runCatching {
+            withTimeoutOrNull(4_200L) {
+                executeNewPipeYouTubeSearch(trimmed, primaryFilter, forceVideoFlag = filter == SearchFilter.VIDEOS)
+            }
+        }.getOrNull().orEmpty()
+
+        // If YouTube Music filter returned sparse results (< 10), supplement with standard YouTube video search
+        val combined = if (primaryTracks.size >= 10 || filter == SearchFilter.ALL) {
+            primaryTracks
+        } else {
+            val fallbackQuery = when (filter) {
+                SearchFilter.VIDEOS -> if (trimmed.contains("video", ignoreCase = true) || trimmed.contains("song", ignoreCase = true)) {
+                    trimmed
+                } else {
+                    "$trimmed official video song"
+                }
+                else -> if (trimmed.contains("song", ignoreCase = true) || trimmed.contains("music", ignoreCase = true)) {
+                    trimmed
+                } else {
+                    "$trimmed song"
+                }
+            }
+            val secondaryTracks = runCatching {
+                withTimeoutOrNull(3_500L) {
+                    executeNewPipeYouTubeSearch(
+                        query = fallbackQuery,
+                        contentFilters = listOf("videos"),
+                        forceVideoFlag = filter == SearchFilter.VIDEOS
+                    )
+                }
+            }.getOrNull().orEmpty()
+            (primaryTracks + secondaryTracks).distinctBy { it.id }
+        }
+
+        combined.take(maxResults)
+    }
+
+    private fun executeNewPipeYouTubeSearch(
+        query: String,
+        contentFilters: List<String>,
+        forceVideoFlag: Boolean
+    ): List<Track> {
+        val service = ServiceList.YouTube
+        val handler = service.searchQHFactory.fromQuery(query, contentFilters, "")
+        val info = SearchInfo.getInfo(service, handler)
+        return info.relatedItems
+            .filterIsInstance<StreamInfoItem>()
+            .mapNotNull { item ->
+                val url = item.url.orEmpty()
+                val videoId = YouTubeMusicClient.extractYouTubeVideoId(url) ?: return@mapNotNull null
+                val title = item.name?.trim().orEmpty()
+                if (title.isBlank()) return@mapNotNull null
+                val durationSec = item.duration.coerceAtLeast(0L)
+                // Skip ultra-short clips/shorts (< 35s) when duration is known
+                if (durationSec in 1L..34L) return@mapNotNull null
+                val artist = item.uploaderName
+                    ?.removeSuffix(" - Topic")
+                    ?.trim()
+                    ?.ifBlank { null }
+                    ?: "Unknown Artist"
+                val bestThumb = item.thumbnails
+                    ?.maxByOrNull { it.width }
+                    ?.url
+                    ?.takeIf { it.startsWith("http") }
+                    ?: Track.defaultThumbnailUrl(videoId)
+                Track(
+                    id = videoId,
+                    title = title,
+                    artist = artist,
+                    durationText = if (durationSec > 0L) YouTubeMusicClient.formatDurationSeconds(durationSec) else null,
+                    durationMs = durationSec * 1000L,
+                    thumbnailUrl = bestThumb,
+                    isVideo = forceVideoFlag || contentFilters.contains("music_videos")
+                )
+            }
+            .distinctBy { it.id }
     }
 
     private suspend fun resolveSearchServiceAudio(

@@ -26,6 +26,7 @@ import com.peecock.ymusic.data.remote.MornyeProvidersClient
 import com.peecock.ymusic.data.remote.NewPipeStreamClient
 import com.peecock.ymusic.data.remote.VideoStreamClient
 import com.peecock.ymusic.data.remote.YouTubeMusicClient
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -53,7 +54,13 @@ class MusicRepository(
         val expiresAtMs: Long
     )
 
+    private data class CachedHomeSections(
+        val sections: List<MusicSection>,
+        val expiresAtMs: Long
+    )
+
     private val resolvedStreamCache = ConcurrentHashMap<String, CachedResolvedStream>()
+    private val homeDiscoveryCache = ConcurrentHashMap<String, CachedHomeSections>()
     private val inflightPrefetches = ConcurrentHashMap.newKeySet<String>()
 
     val favorites: Flow<List<Track>> = dao.observeFavorites().map { list -> list.map { it.toTrack() } }
@@ -71,29 +78,179 @@ class MusicRepository(
         moodQuery: String?,
         preferVideo: Boolean = false,
         countries: List<ContentCountry> = ContentCountries.defaultSelection(),
-        regionAwareMood: Boolean = true
-    ): List<MusicSection> = youtubeClient.loadHomeDiscovery(
-        moodQuery = moodQuery,
-        preferVideo = preferVideo,
-        countries = countries,
-        regionAwareMood = regionAwareMood
-    )
+        regionAwareMood: Boolean = true,
+        forceRefresh: Boolean = false
+    ): List<MusicSection> {
+        val activeCountries = countries.ifEmpty { ContentCountries.defaultSelection() }
+        val cacheKey = "${moodQuery.orEmpty()}_${preferVideo}_${regionAwareMood}_${activeCountries.joinToString(",") { it.code }}"
+        if (!forceRefresh) {
+            val cached = homeDiscoveryCache[cacheKey]
+            if (cached != null && System.currentTimeMillis() < cached.expiresAtMs && cached.sections.isNotEmpty()) {
+                return cached.sections
+            }
+        }
+
+        val ytSections = runCatching {
+            youtubeClient.loadHomeDiscovery(
+                moodQuery = moodQuery,
+                preferVideo = preferVideo,
+                countries = activeCountries,
+                regionAwareMood = regionAwareMood
+            )
+        }.getOrDefault(emptyList())
+
+        // If InnerTube returned empty or very few tracks, supplement using native NewPipeExtractor search
+        val totalTracks = ytSections.sumOf { it.tracks.size }
+        val finalSections = if (ytSections.isNotEmpty() && totalTracks >= 14) {
+            ytSections
+        } else {
+            val fallbackSections = buildNewPipeHomeFallback(
+                moodQuery = moodQuery,
+                preferVideo = preferVideo,
+                countries = activeCountries,
+                regionAwareMood = regionAwareMood
+            )
+            if (ytSections.isEmpty()) {
+                fallbackSections
+            } else {
+                val existingTitles = ytSections.map { it.title.lowercase() }.toSet()
+                ytSections + fallbackSections.filterNot { it.title.lowercase() in existingTitles }
+            }
+        }
+
+        if (finalSections.isNotEmpty()) {
+            homeDiscoveryCache[cacheKey] = CachedHomeSections(
+                sections = finalSections,
+                expiresAtMs = System.currentTimeMillis() + 10L * 60L * 1000L
+            )
+        }
+        return finalSections
+    }
+
+    private suspend fun buildNewPipeHomeFallback(
+        moodQuery: String?,
+        preferVideo: Boolean,
+        countries: List<ContentCountry>,
+        regionAwareMood: Boolean
+    ): List<MusicSection> = coroutineScope {
+        val primary = countries.first()
+        if (!moodQuery.isNullOrBlank()) {
+            val q = when {
+                preferVideo -> primary.videoQuery
+                regionAwareMood -> "${primary.name} $moodQuery"
+                else -> moodQuery
+            }
+            val songsJob = async {
+                newPipeClient.searchYouTube(
+                    query = q,
+                    filter = if (preferVideo) SearchFilter.VIDEOS else SearchFilter.SONGS,
+                    maxResults = 20
+                )
+            }
+            val videosJob = async {
+                newPipeClient.searchYouTube(
+                    query = "$q official music video",
+                    filter = SearchFilter.VIDEOS,
+                    maxResults = 16
+                )
+            }
+            val songs = songsJob.await()
+            val videos = videosJob.await().filterNot { v -> songs.any { it.id == v.id } }
+            buildList {
+                if (songs.isNotEmpty()) {
+                    add(
+                        MusicSection(
+                            title = if (preferVideo) "${primary.name} Music Videos" else "Top Picks",
+                            subtitle = primary.subtitle,
+                            tracks = songs.take(18)
+                        )
+                    )
+                }
+                if (videos.isNotEmpty()) {
+                    add(
+                        MusicSection(
+                            title = "Official Music Videos",
+                            subtitle = "Full-length HD videos & audio",
+                            tracks = videos.take(16)
+                        )
+                    )
+                }
+            }
+        } else {
+            val queries = listOf(
+                Triple("Trending in ${primary.name}", primary.subtitle, primary.musicQuery to SearchFilter.SONGS),
+                Triple("${primary.name} Music Videos", "Watch & listen in HD", primary.videoQuery to SearchFilter.VIDEOS),
+                Triple("Top Melodies & Film Hits", "Popular vocal & soundtrack hits", "${primary.name} top romantic melodic hit songs" to SearchFilter.SONGS),
+                Triple("Global Chartbusters", "International hits & viral tracks", "Global top pop trending hit songs" to SearchFilter.SONGS)
+            )
+            queries.map { (title, subtitle, pair) ->
+                async {
+                    val tracks = newPipeClient.searchYouTube(pair.first, pair.second, maxResults = 18)
+                    if (tracks.isNotEmpty()) {
+                        MusicSection(title = title, subtitle = subtitle, tracks = tracks)
+                    } else null
+                }
+            }.mapNotNull { it.await() }
+        }
+    }
+
+    suspend fun fetchSearchSuggestions(
+        query: String,
+        regionCode: String = ContentCountries.DEFAULT_CODE
+    ): List<String> = youtubeClient.fetchSearchSuggestions(query, regionCode)
 
     suspend fun searchTracks(
         query: String,
         filter: SearchFilter,
         regionCode: String = ContentCountries.DEFAULT_CODE
-    ): List<Track> {
+    ): List<Track> = coroutineScope {
         val trimmed = query.trim().take(200)
-        if (trimmed.isNotEmpty()) {
-            dao.upsertSearchQuery(SearchHistoryEntity(query = trimmed, searchedAt = System.currentTimeMillis()))
+        if (trimmed.isEmpty()) return@coroutineScope emptyList()
+        dao.upsertSearchQuery(SearchHistoryEntity(query = trimmed, searchedAt = System.currentTimeMillis()))
+
+        // Direct YouTube URL fast-path
+        val directId = YouTubeMusicClient.extractYouTubeVideoId(trimmed)
+        if (directId != null) {
+            val meta = youtubeClient.fetchTrackMetadata(directId)
+            if (meta != null) return@coroutineScope listOf(meta)
         }
-        return youtubeClient.search(
-            query = trimmed,
-            filter = filter,
-            regionCode = regionCode,
-            strictRelevance = true
-        )
+
+        // Bounded 2-way parallel search: YouTube Music/Web InnerTube + native NewPipeExtractor YouTube Search
+        val ytDeferred = async {
+            runCatching {
+                withTimeoutOrNull(5_500L) {
+                    youtubeClient.search(
+                        query = trimmed,
+                        filter = filter,
+                        regionCode = regionCode,
+                        strictRelevance = true
+                    )
+                }
+            }.getOrNull().orEmpty()
+        }
+        val npDeferred = async {
+            runCatching {
+                withTimeoutOrNull(5_500L) {
+                    newPipeClient.searchYouTube(
+                        query = trimmed,
+                        filter = filter,
+                        maxResults = 25
+                    )
+                }
+            }.getOrNull().orEmpty()
+        }
+
+        val ytTracks = ytDeferred.await()
+        val npTracks = npDeferred.await()
+        val combined = (npTracks + ytTracks)
+            .map { if (filter == SearchFilter.VIDEOS) it.copy(isVideo = true) else it }
+            .distinctBy { it.id }
+
+        if (combined.isEmpty()) {
+            emptyList()
+        } else {
+            YouTubeMusicClient.rankAndFilterSearchResults(trimmed, combined, filter).take(30)
+        }
     }
 
     suspend fun fetchTrackByVideoId(videoId: String): Track? =

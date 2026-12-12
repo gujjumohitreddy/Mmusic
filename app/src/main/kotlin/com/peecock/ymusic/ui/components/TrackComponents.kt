@@ -75,13 +75,16 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.peecock.ymusic.R
 import com.peecock.ymusic.data.model.PlaybackMode
 import com.peecock.ymusic.data.model.PlaylistSummary
@@ -123,6 +126,25 @@ fun AnimatedWaveBars(
     color: Color = MaterialTheme.colorScheme.primary,
     modifier: Modifier = Modifier
 ) {
+    if (!isPlaying) {
+        Row(
+            modifier = modifier.height(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            repeat(3) {
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(color)
+                )
+            }
+        }
+        return
+    }
+
     val transition = rememberInfiniteTransition(label = "wave_bars")
     val bar1 by transition.animateFloat(
         initialValue = 0.25f,
@@ -148,16 +170,27 @@ fun AnimatedWaveBars(
         horizontalArrangement = Arrangement.spacedBy(2.5.dp),
         verticalAlignment = Alignment.Bottom
     ) {
-        listOf(bar1, bar2, bar3).forEach { fraction ->
-            val heightFraction = if (isPlaying) fraction else 0.3f
-            Box(
-                modifier = Modifier
-                    .width(3.dp)
-                    .height((16.dp * heightFraction).coerceAtLeast(4.dp))
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(color)
-            )
-        }
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height((16.dp * bar1).coerceAtLeast(4.dp))
+                .clip(RoundedCornerShape(2.dp))
+                .background(color)
+        )
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height((16.dp * bar2).coerceAtLeast(4.dp))
+                .clip(RoundedCornerShape(2.dp))
+                .background(color)
+        )
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .height((16.dp * bar3).coerceAtLeast(4.dp))
+                .clip(RoundedCornerShape(2.dp))
+                .background(color)
+        )
     }
 }
 
@@ -166,58 +199,40 @@ fun TrackArtwork(
     url: String?,
     contentDescription: String,
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 14.dp
+    cornerRadius: Dp = 14.dp,
+    decodeSizePx: Int = 256
 ) {
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
+    val context = LocalContext.current
     Box(
         modifier = modifier
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center
     ) {
-        if (url.isNullOrBlank()) {
-            Icon(
-                imageVector = Icons.Rounded.MusicNote,
-                contentDescription = contentDescription,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(28.dp)
-            )
-        } else {
-            SubcomposeAsyncImage(
-                model = url,
+        Icon(
+            imageVector = Icons.Rounded.MusicNote,
+            contentDescription = if (url.isNullOrBlank()) contentDescription else null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            modifier = Modifier.size(22.dp)
+        )
+        if (!url.isNullOrBlank()) {
+            val request = remember(url, decodeSizePx) {
+                ImageRequest.Builder(context)
+                    .data(url)
+                    .size(decodeSizePx)
+                    .memoryCacheKey("${url}_$decodeSizePx")
+                    .diskCacheKey(url)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .crossfade(false)
+                    .build()
+            }
+            AsyncImage(
+                model = request,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-                loading = {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MusicNote,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                },
-                error = {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MusicNote,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
+                modifier = Modifier.fillMaxSize()
             )
         }
     }
@@ -248,7 +263,7 @@ fun QuickPickTile(
         ),
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
-            .bouncyClickable(onClick = onClick)
+            .clickable(onClick = onClick)
             .testTag("quick_pick_${track.id}")
     ) {
         Row(
@@ -306,12 +321,6 @@ fun TrackListRow(
     modifier: Modifier = Modifier,
     isPlaying: Boolean = true
 ) {
-    val favScale by animateFloatAsState(
-        targetValue = if (isFavorite) 1.12f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-        label = "fav_pop"
-    )
-
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -323,7 +332,7 @@ fun TrackListRow(
                     Color.Transparent
                 }
             )
-            .bouncyClickable(scaleDown = 0.985f, onClick = onClick)
+            .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -403,12 +412,7 @@ fun TrackListRow(
                 imageVector = if (isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                 contentDescription = stringResource(R.string.cd_favorite),
                 tint = if (isFavorite) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .size(20.dp)
-                    .graphicsLayer {
-                        scaleX = favScale
-                        scaleY = favScale
-                    }
+                modifier = Modifier.size(20.dp)
             )
         }
 
@@ -438,7 +442,7 @@ fun FeaturedTrackCard(
         modifier = modifier
             .width(158.dp)
             .clip(RoundedCornerShape(20.dp))
-            .bouncyClickable(onClick = onClick)
+            .clickable(onClick = onClick)
             .testTag("featured_card_${track.id}"),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(
@@ -557,21 +561,9 @@ fun MiniPlayerBar(
     modifier: Modifier = Modifier
 ) {
     val track = playbackState.currentTrack ?: return
-    val playbackProgress by progressFlow.collectAsStateWithLifecycle()
-    val effectiveDuration = playbackProgress.durationMs.takeIf { it > 0L } ?: playbackState.durationMs
-    val targetProgress = if (effectiveDuration > 0L) {
-        (playbackProgress.positionMs.toFloat() / effectiveDuration.toFloat()).coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-    val progress by animateFloatAsState(
-        targetValue = targetProgress,
-        animationSpec = tween(durationMillis = 220),
-        label = "mini_progress"
-    )
     val ambientColor by animateColorAsState(
         targetValue = dynamicAmbientColorFor(track.id),
-        animationSpec = tween(durationMillis = 600),
+        animationSpec = tween(durationMillis = 500),
         label = "mini_ambient"
     )
 
@@ -623,7 +615,7 @@ fun MiniPlayerBar(
                 )
             }
             .clip(RoundedCornerShape(22.dp))
-            .bouncyClickable(scaleDown = 0.985f, onClick = onExpand)
+            .clickable(onClick = onExpand)
             .testTag("mini_player_bar"),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(1.dp, ambientColor.copy(alpha = 0.55f)),
@@ -747,16 +739,34 @@ fun MiniPlayerBar(
                 }
             }
 
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp),
-                color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+            MiniPlayerProgressLine(
+                progressFlow = progressFlow,
+                fallbackDurationMs = playbackState.durationMs
             )
         }
     }
+}
+
+@Composable
+private fun MiniPlayerProgressLine(
+    progressFlow: StateFlow<PlaybackProgress>,
+    fallbackDurationMs: Long
+) {
+    val playbackProgress by progressFlow.collectAsStateWithLifecycle()
+    val effectiveDuration = playbackProgress.durationMs.takeIf { it > 0L } ?: fallbackDurationMs
+    val fraction = if (effectiveDuration > 0L) {
+        (playbackProgress.positionMs.toFloat() / effectiveDuration.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    LinearProgressIndicator(
+        progress = { fraction },
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.5.dp),
+        color = MaterialTheme.colorScheme.primary,
+        trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

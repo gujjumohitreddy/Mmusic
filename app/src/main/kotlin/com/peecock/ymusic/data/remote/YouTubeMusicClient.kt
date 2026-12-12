@@ -279,20 +279,43 @@ class YouTubeMusicClient {
                 regionAwareMood -> "${activeCountries.first().name} $moodQuery"
                 else -> moodQuery
             }
-            val moodTracks = search(effectiveQuery, filter, primaryGl).map {
-                if (preferVideo) it.copy(isVideo = true) else it
+            val moodSections = coroutineScope {
+                val primaryJob = async {
+                    runCatching {
+                        search(effectiveQuery, filter, primaryGl)
+                    }.getOrDefault(emptyList()).map { if (preferVideo) it.copy(isVideo = true) else it }
+                }
+                val videoJob = async {
+                    val vQuery = if (preferVideo) "$effectiveQuery official video" else "$effectiveQuery official music video"
+                    runCatching {
+                        search(vQuery, SearchFilter.VIDEOS, primaryGl)
+                    }.getOrDefault(emptyList()).map { it.copy(isVideo = true) }
+                }
+                val primaryTracks = primaryJob.await().distinctBy { it.id }
+                val videoTracks = videoJob.await().distinctBy { it.id }
+                buildList {
+                    if (primaryTracks.isNotEmpty()) {
+                        add(
+                            MusicSection(
+                                title = if (preferVideo) "${activeCountries.first().name} Music Videos" else "Top Picks",
+                                subtitle = if (preferVideo) "Watch & listen in HD" else activeCountries.joinToString(" • ") { it.name },
+                                tracks = primaryTracks.take(18)
+                            )
+                        )
+                    }
+                    val uniqueVideos = videoTracks.filterNot { v -> primaryTracks.take(18).any { it.id == v.id } }
+                    if (uniqueVideos.isNotEmpty()) {
+                        add(
+                            MusicSection(
+                                title = if (preferVideo) "More Official Videos" else "Official Music Videos",
+                                subtitle = "Full-length HD videos & audio",
+                                tracks = uniqueVideos.take(16)
+                            )
+                        )
+                    }
+                }
             }
-            return@withContext if (moodTracks.isNotEmpty()) {
-                listOf(
-                    MusicSection(
-                        title = if (preferVideo) "${activeCountries.first().name} Music Videos" else "Curated Mix",
-                        subtitle = if (preferVideo) "Watch & listen in HD" else activeCountries.joinToString(" • ") { it.name },
-                        tracks = moodTracks.take(18)
-                    )
-                )
-            } else {
-                emptyList()
-            }
+            return@withContext moodSections
         }
 
         // Parallel region-curated Home discovery (India default + any added countries)
@@ -302,49 +325,73 @@ class YouTubeMusicClient {
                 listOf(
                     async {
                         val tracks = runCatching {
-                            search("Bollywood trending hit songs 2025 Arijit Singh Pritam", SearchFilter.SONGS, "IN")
+                            search("Bollywood latest trending Hindi hit songs", SearchFilter.SONGS, "IN")
                         }.getOrDefault(emptyList())
                         if (tracks.isNotEmpty()) {
                             MusicSection(
                                 title = "Trending in India",
                                 subtitle = "Top Hindi & Bollywood hits",
-                                tracks = tracks.take(14)
+                                tracks = tracks.take(18)
                             )
                         } else null
                     },
                     async {
                         val videos = runCatching {
-                            search("new Indian Bollywood Telugu Tamil official music video 2025", SearchFilter.VIDEOS, "IN")
+                            search("Indian Bollywood Telugu Tamil latest official music video", SearchFilter.VIDEOS, "IN")
                         }.getOrDefault(emptyList()).map { it.copy(isVideo = true) }
                         if (videos.isNotEmpty()) {
                             MusicSection(
                                 title = "Indian Music Videos",
                                 subtitle = "Watch & listen in HD",
-                                tracks = videos.take(12)
+                                tracks = videos.take(16)
                             )
                         } else null
                     },
                     async {
                         val south = runCatching {
-                            search("Telugu Tamil trending hit songs 2025 Anirudh DSP", SearchFilter.SONGS, "IN")
+                            search("Telugu Tamil latest trending hit songs", SearchFilter.SONGS, "IN")
                         }.getOrDefault(emptyList())
                         if (south.isNotEmpty()) {
                             MusicSection(
                                 title = "Telugu & Tamil Hits",
                                 subtitle = "Tollywood & Kollywood chartbusters",
-                                tracks = south.take(12)
+                                tracks = south.take(18)
                             )
                         } else null
                     },
                     async {
                         val punjabi = runCatching {
-                            search("Punjabi hit songs 2025 Diljit Dosanjh Karan Aujla", SearchFilter.SONGS, "IN")
+                            search("Punjabi latest trending hit songs", SearchFilter.SONGS, "IN")
                         }.getOrDefault(emptyList())
                         if (punjabi.isNotEmpty()) {
                             MusicSection(
                                 title = "Punjabi & Desi Beats",
                                 subtitle = "Top Punjabi & Indie tracks",
-                                tracks = punjabi.take(12)
+                                tracks = punjabi.take(16)
+                            )
+                        } else null
+                    },
+                    async {
+                        val romantic = runCatching {
+                            search("Indian romantic melodic love hit songs", SearchFilter.SONGS, "IN")
+                        }.getOrDefault(emptyList())
+                        if (romantic.isNotEmpty()) {
+                            MusicSection(
+                                title = "Romantic & Melodic",
+                                subtitle = "Timeless acoustic & film melodies",
+                                tracks = romantic.take(16)
+                            )
+                        } else null
+                    },
+                    async {
+                        val global = runCatching {
+                            search("Global top pop trending hit songs", SearchFilter.SONGS, "IN")
+                        }.getOrDefault(emptyList())
+                        if (global.isNotEmpty()) {
+                            MusicSection(
+                                title = "Global Chartbusters",
+                                subtitle = "International hits & viral tracks",
+                                tracks = global.take(16)
                             )
                         } else null
                     }
@@ -360,7 +407,7 @@ class YouTubeMusicClient {
                             MusicSection(
                                 title = "Trending in ${country.name}",
                                 subtitle = country.subtitle,
-                                tracks = tracks.take(14)
+                                tracks = tracks.take(18)
                             )
                         } else null
                     }
@@ -373,7 +420,7 @@ class YouTubeMusicClient {
                                 MusicSection(
                                     title = "${country.name} Music Videos",
                                     subtitle = "Watch & listen in HD",
-                                    tracks = videos.take(10)
+                                    tracks = videos.take(16)
                                 )
                             } else null
                         }
@@ -443,6 +490,34 @@ class YouTubeMusicClient {
         }
 
         emptyList()
+    }
+
+    /**
+     * Fetches fast live YouTube search autocomplete suggestions while the user types.
+     */
+    suspend fun fetchSearchSuggestions(
+        query: String,
+        regionCode: String = ContentCountries.DEFAULT_CODE
+    ): List<String> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return@withContext emptyList()
+        runCatching {
+            withTimeoutOrNull(1_600L) {
+                val text = fastStreamClient.get("https://suggestqueries-clients6.google.com/complete/search") {
+                    parameter("client", "firefox")
+                    parameter("ds", "yt")
+                    parameter("hl", "en")
+                    parameter("gl", regionCode)
+                    parameter("q", trimmed)
+                    header("User-Agent", WEB_USER_AGENT)
+                }.bodyAsText()
+                val root = json.parseToJsonElement(text).jsonArray
+                val arr = root.getOrNull(1)?.jsonArray ?: return@withTimeoutOrNull emptyList()
+                arr.mapNotNull { elem ->
+                    elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                }.distinct().take(8)
+            }
+        }.getOrNull().orEmpty()
     }
 
     suspend fun fetchRelatedTracks(videoId: String): List<Track> = withContext(Dispatchers.IO) {
@@ -1175,21 +1250,43 @@ class YouTubeMusicClient {
         regionCode: String = ContentCountries.DEFAULT_CODE,
         strictRelevance: Boolean = false
     ): List<Track> = coroutineScope {
-        val visitor = withTimeoutOrNull(1_000L) { getOrFetchVisitorData() }
+        val visitor = withTimeoutOrNull(900L) { getOrFetchVisitorData() }
         val lowerQ = query.lowercase()
         val hasMusicCue = MUSIC_QUERY_CUES.any { Regex("\\b${Regex.escape(it)}\\b").containsMatchIn(lowerQ) }
 
-        if (strictRelevance && filter == SearchFilter.VIDEOS) {
+        if (strictRelevance) {
             val ytMusicDeferred = async {
-                runCatching { executeInnerTubeSearch(query, filter.params, regionCode, visitor) }.getOrDefault(emptyList())
+                runCatching {
+                    val primary = executeInnerTubeSearch(query, filter.params, regionCode, visitor)
+                    if (primary.isNotEmpty() || filter.params.isEmpty()) {
+                        primary
+                    } else {
+                        executeInnerTubeSearch(query, "", regionCode, visitor)
+                    }
+                }.getOrDefault(emptyList())
             }
-            val webVideoQuery = if (hasMusicCue) query else "$query official video song"
+            val webQuery = when {
+                filter == SearchFilter.VIDEOS -> if (hasMusicCue) query else "$query official video song"
+                hasMusicCue -> query
+                else -> "$query song"
+            }
             val ytWebDeferred = async {
-                runCatching { searchYouTubeWeb(webVideoQuery, regionCode, visitor) }.getOrDefault(emptyList())
+                runCatching {
+                    withTimeoutOrNull(3_200L) { searchYouTubeWeb(webQuery, regionCode, visitor) }
+                }.getOrNull().orEmpty()
             }
-            val combined = (ytMusicDeferred.await() + ytWebDeferred.await())
-                .map { it.copy(isVideo = true) }
-                .distinctBy { it.id }
+
+            val wantsLong = LONG_MIX_QUERY_TERMS.any { lowerQ.contains(it) }
+            val ytMusicTracks = ytMusicDeferred.await()
+                .map { if (filter == SearchFilter.VIDEOS) it.copy(isVideo = true) else it }
+            val ytWebTracks = ytWebDeferred.await()
+                .filter { track ->
+                    val dur = track.durationMs
+                    dur == 0L || (dur >= 35_000L && (wantsLong || dur <= 15L * 60L * 1000L))
+                }
+                .map { if (filter == SearchFilter.VIDEOS) it.copy(isVideo = true) else it }
+
+            val combined = (ytMusicTracks + ytWebTracks).distinctBy { it.id }
             return@coroutineScope rankAndFilterSearchResults(query, combined, filter).take(30)
         }
 
@@ -1200,42 +1297,10 @@ class YouTubeMusicClient {
             executeInnerTubeSearch(query, "", regionCode, visitor)
         }
 
-        val mapped = rawTracks
+        rawTracks
             .map { if (filter == SearchFilter.VIDEOS) it.copy(isVideo = true) else it }
             .distinctBy { it.id }
-
-        if (!strictRelevance) {
-            return@coroutineScope mapped.take(30)
-        }
-
-        val rankedPrimary = rankAndFilterSearchResults(query, mapped, filter)
-        // If YouTube Music returned fewer than 4 strong matches for the song or movie name,
-        // supplement with standard YouTube search tuned strictly for songs
-        val strongCount = rankedPrimary.count { track ->
-            computeSearchRelevance(query, track, filter).strongMatch
-        }
-        if (strongCount >= 4) {
-            return@coroutineScope rankedPrimary.take(30)
-        }
-
-        val webQuery = when {
-            filter == SearchFilter.VIDEOS -> if (hasMusicCue) query else "$query official video song"
-            hasMusicCue -> query
-            else -> "$query full song"
-        }
-        val ytWebTracks = runCatching {
-            withTimeoutOrNull(3_000L) { searchYouTubeWeb(webQuery, regionCode, visitor) }
-        }.getOrNull().orEmpty()
-            .filter { track ->
-                // Filter out shorts (< 45s) and full movies/podcasts (> 15m) unless explicitly requested
-                val wantsLong = LONG_MIX_QUERY_TERMS.any { lowerQ.contains(it) }
-                val dur = track.durationMs
-                dur == 0L || (dur >= 45_000L && (wantsLong || dur <= 15L * 60L * 1000L))
-            }
-            .map { if (filter == SearchFilter.VIDEOS) it.copy(isVideo = true) else it }
-
-        val merged = (rankedPrimary + ytWebTracks).distinctBy { it.id }
-        rankAndFilterSearchResults(query, merged, filter).take(30)
+            .take(30)
     }
 
     private suspend fun executeInnerTubeSearch(
@@ -1273,7 +1338,7 @@ class YouTubeMusicClient {
             putJsonObject("context") {
                 putJsonObject("client") {
                     put("clientName", "WEB")
-                    put("clientVersion", "2.20250310.01.00")
+                    put("clientVersion", "2.20260115.01.00")
                     put("hl", "en")
                     put("gl", regionCode)
                     if (!visitor.isNullOrBlank()) put("visitorData", visitor)
@@ -1286,7 +1351,7 @@ class YouTubeMusicClient {
             header("Origin", "https://www.youtube.com")
             header("Referer", "https://www.youtube.com/")
             header("X-YouTube-Client-Name", "1")
-            header("X-YouTube-Client-Version", "2.20250310.01.00")
+            header("X-YouTube-Client-Version", "2.20260115.01.00")
             if (!visitor.isNullOrBlank()) header("X-Goog-Visitor-Id", visitor)
             contentType(ContentType.Application.Json)
             setBody(body.toString())
@@ -1295,7 +1360,7 @@ class YouTubeMusicClient {
         val root = json.parseToJsonElement(response.bodyAsText())
         val tracks = mutableListOf<Track>()
         collectYouTubeWebVideos(root, tracks)
-        return tracks.distinctBy { it.id }.take(20)
+        return tracks.distinctBy { it.id }.take(25)
     }
 
     private suspend fun searchPiped(instance: String, query: String, filter: SearchFilter): List<Track> {
@@ -2120,10 +2185,52 @@ class YouTubeMusicClient {
             val albumTokens = normAlbum.split(" ").filter { it.isNotBlank() }.toSet()
             val combinedTokens = normCombined.split(" ").filter { it.isNotBlank() }.toSet()
 
+            fun editDistance(a: String, b: String): Int {
+                if (a == b) return 0
+                if (kotlin.math.abs(a.length - b.length) > 2) return 3
+                val prev = IntArray(b.length + 1) { it }
+                val curr = IntArray(b.length + 1)
+                for (i in 1..a.length) {
+                    curr[0] = i
+                    var minRow = curr[0]
+                    for (j in 1..b.length) {
+                        val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                        curr[j] = minOf(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                        if (curr[j] < minRow) minRow = curr[j]
+                    }
+                    if (minRow > 2) return 3
+                    System.arraycopy(curr, 0, prev, 0, b.length + 1)
+                }
+                return prev[b.length]
+            }
+
             fun tokenMatchWeight(qToken: String, targetTokens: Set<String>): Float {
                 if (qToken in targetTokens) return 1.0f
                 if (qToken.length >= 3 && targetTokens.any { it.startsWith(qToken) || (it.length >= 4 && qToken.startsWith(it)) }) {
-                    return 0.72f
+                    return 0.78f
+                }
+                // Typo / transliteration tolerance (e.g. minor spelling variants & phonetic endings)
+                if (qToken.length >= 4) {
+                    val maxDist = if (qToken.length >= 7) 2 else 1
+                    val bestDist = targetTokens
+                        .asSequence()
+                        .filter { it.length >= 4 && it[0] == qToken[0] }
+                        .minOfOrNull { editDistance(qToken, it) }
+                    if (bestDist != null && bestDist <= maxDist) {
+                        return if (bestDist == 1) 0.80f else 0.72f
+                    }
+                    if (qToken.length >= 6) {
+                        val hasPhoneticPrefix = targetTokens.any { cand ->
+                            if (cand.length < 6 || cand[0] != qToken[0]) return@any false
+                            var prefixLen = 0
+                            val limit = minOf(qToken.length, cand.length)
+                            while (prefixLen < limit && qToken[prefixLen] == cand[prefixLen]) {
+                                prefixLen++
+                            }
+                            prefixLen >= 5 && (prefixLen.toFloat() / maxOf(qToken.length, cand.length).toFloat()) >= 0.62f
+                        }
+                        if (hasPhoneticPrefix) return 0.70f
+                    }
                 }
                 return 0f
             }
@@ -2137,14 +2244,23 @@ class YouTubeMusicClient {
             val albumRatio = (albumTokenWeight / denom).coerceIn(0f, 1f)
             val combinedRatio = (combinedTokenWeight / denom).coerceIn(0f, 1f)
 
-            val exactTitle = normTitle == coreQueryPhrase || normRawTitle == normQuery || normTitle == normQuery
+            val compactQuery = coreQueryPhrase.replace(" ", "")
+            val compactTitle = normTitle.replace(" ", "")
+            val compactCombined = normCombined.replace(" ", "")
+            val compactTitleMatch = compactQuery.length >= 5 && compactTitle.contains(compactQuery)
+            val compactCombinedMatch = compactQuery.length >= 5 && compactCombined.contains(compactQuery)
+
+            val exactTitle = normTitle == coreQueryPhrase || normRawTitle == normQuery || normTitle == normQuery ||
+                (compactQuery.length >= 5 && compactTitle == compactQuery)
             val startsWithTitle = !exactTitle && coreQueryPhrase.length >= 3 &&
                 (normTitle.startsWith(coreQueryPhrase) || normRawTitle.startsWith(coreQueryPhrase))
-            val containsTitlePhrase = !exactTitle && coreQueryPhrase.length >= 3 &&
-                (normTitle.contains(coreQueryPhrase) || normRawTitle.contains(coreQueryPhrase))
+            val containsTitlePhrase = !exactTitle && (
+                (coreQueryPhrase.length >= 3 && (normTitle.contains(coreQueryPhrase) || normRawTitle.contains(coreQueryPhrase))) ||
+                    compactTitleMatch
+                )
             val albumMatched = normAlbum.isNotBlank() && coreQueryPhrase.length >= 3 &&
                 (normAlbum == coreQueryPhrase || normAlbum.contains(coreQueryPhrase) || albumRatio >= 0.85f)
-            val containsCombinedPhrase = coreQueryPhrase.length >= 3 && normCombined.contains(coreQueryPhrase)
+            val containsCombinedPhrase = (coreQueryPhrase.length >= 3 && normCombined.contains(coreQueryPhrase)) || compactCombinedMatch
             val phraseMatched = exactTitle || startsWithTitle || containsTitlePhrase || albumMatched || containsCombinedPhrase
 
             var score = 0
@@ -2225,7 +2341,7 @@ class YouTubeMusicClient {
                 .filter { it.length >= 2 && it !in SEARCH_STOPWORDS }
                 .size
                 .coerceAtLeast(1)
-            val minTokenRatio = if (meaningfulCount >= 2) 0.55f else 0.70f
+            val minTokenRatio = if (meaningfulCount >= 2) 0.50f else 0.68f
 
             val scored = tracks.mapIndexed { idx, track ->
                 val rel = computeSearchRelevance(trimmed, track, filter)
@@ -2249,8 +2365,8 @@ class YouTubeMusicClient {
             val pool = when {
                 strongMatches.size >= 3 -> solidMatches
                 solidMatches.isNotEmpty() -> solidMatches
-                // Keep top few only if zero Latin/token overlap (e.g., cross-script transliteration)
-                else -> cleanMusic.take(6)
+                // Keep clean top results if zero Latin/token overlap (e.g., cross-script transliteration)
+                else -> cleanMusic.take(18)
             }
 
             return pool

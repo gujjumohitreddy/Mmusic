@@ -10,6 +10,10 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.peecock.ymusic.data.download.MediaDownloadManager
 import com.peecock.ymusic.data.local.ProviderPreferences
 import com.peecock.ymusic.data.local.YMusicDatabase
@@ -25,9 +29,30 @@ import com.peecock.ymusic.player.EqualizerEngine
 import com.peecock.ymusic.player.PlaybackManager
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 
-class MainApplication : Application() {
+class MainApplication : Application(), ImageLoaderFactory {
+
+    override fun newImageLoader(): ImageLoader {
+        return ImageLoader.Builder(this)
+            .okHttpClient { mediaOkHttpClient }
+            .memoryCache {
+                MemoryCache.Builder(this)
+                    .maxSizePercent(0.22)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(cacheDir, "artwork_cache"))
+                    .maxSizeBytes(80L * 1024L * 1024L)
+                    .build()
+            }
+            .allowHardware(true)
+            .respectCacheHeaders(false)
+            .crossfade(false)
+            .build()
+    }
 
     val database: YMusicDatabase by lazy {
         YMusicDatabase.getInstance(this)

@@ -441,4 +441,32 @@ class YMusicAppTest {
         assertEquals(ProviderIds.MORNYE_HIFI, parsed[0].mappedProviderId)
         assertEquals(ProviderIds.LRCLIB, parsed[1].mappedProviderId)
     }
+
+    @Test
+    fun fuzzyTypoAndCompactPhraseSearchMatchesExactSong() {
+        val candidates = listOf(
+            Track(id = "unr11111111", title = "Ocean Breeze", artist = "Calm Band", durationMs = 210_000L),
+            Track(id = "tgt22222222", title = "Starlight Serenade (Official Video)", artist = "Aurora Ensemble", durationMs = 240_000L),
+            Track(id = "tgt33333333", title = "Golden Horizon", artist = "Skyline Singers", durationMs = 225_000L)
+        )
+
+        // Single-character typo should still find the exact target song and exclude unrelated songs
+        val typoRanked = YouTubeMusicClient.rankAndFilterSearchResults(
+            query = "Starlite Serenad",
+            tracks = candidates,
+            filter = SearchFilter.SONGS
+        )
+        assertTrue(typoRanked.isNotEmpty())
+        assertEquals("tgt22222222", typoRanked.first().id)
+        assertTrue(typoRanked.none { it.id == "unr11111111" })
+
+        // Missing spaces (compact query) should still match the exact song
+        val compactRanked = YouTubeMusicClient.rankAndFilterSearchResults(
+            query = "goldenhorizon",
+            tracks = candidates,
+            filter = SearchFilter.SONGS
+        )
+        assertTrue(compactRanked.isNotEmpty())
+        assertEquals("tgt33333333", compactRanked.first().id)
+    }
 }

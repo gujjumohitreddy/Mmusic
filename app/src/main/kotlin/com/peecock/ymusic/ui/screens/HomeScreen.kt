@@ -47,7 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -100,18 +100,19 @@ fun HomeScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .drawBehind {
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            primaryGlow.copy(alpha = 0.24f),
-                            secondaryGlow.copy(alpha = 0.08f),
-                            Color.Transparent
-                        ),
-                        center = Offset(size.width * 0.16f, size.height * 0.05f),
-                        radius = size.width * 0.95f
-                    )
+            .drawWithCache {
+                val gradient = Brush.radialGradient(
+                    colors = listOf(
+                        primaryGlow.copy(alpha = 0.22f),
+                        secondaryGlow.copy(alpha = 0.07f),
+                        Color.Transparent
+                    ),
+                    center = Offset(size.width * 0.16f, size.height * 0.05f),
+                    radius = size.width * 0.95f
                 )
+                onDrawBehind {
+                    drawRect(brush = gradient)
+                }
             }
             .statusBarsPadding()
             .testTag("home_screen"),
@@ -388,7 +389,7 @@ fun HomeScreen(
                         )
                     }
 
-                    if (sectionIndex == 0 || sectionIndex == 2) {
+                    if (sectionIndex % 2 == 0) {
                         item(key = "section_cards_$sectionIndex") {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 20.dp),
@@ -407,7 +408,7 @@ fun HomeScreen(
                         }
                     } else {
                         items(
-                            items = section.tracks.take(8),
+                            items = section.tracks.take(14),
                             key = { "sec_${sectionIndex}_row_${it.id}" }
                         ) { track ->
                             TrackListRow(

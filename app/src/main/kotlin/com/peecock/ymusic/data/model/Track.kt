@@ -1,7 +1,9 @@
 package com.peecock.ymusic.data.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
+@Immutable
 @Serializable
 data class Track(
     val id: String,
@@ -19,6 +21,7 @@ data class Track(
     }
 }
 
+@Immutable
 data class PlaylistSummary(
     val id: String,
     val name: String,
@@ -27,6 +30,7 @@ data class PlaylistSummary(
     val createdAt: Long = 0L
 )
 
+@Immutable
 data class ResolvedMediaStream(
     val audioUrl: String,
     val videoUrl: String? = null,
@@ -61,6 +65,7 @@ enum class ThemeMode(val label: String, val description: String) {
     MORNYE_LIGHT("Mornye Light", "Crisp porcelain daylight workspace")
 }
 
+@Immutable
 data class EqualizerPreset(
     val id: String,
     val label: String,
@@ -79,17 +84,20 @@ object EqualizerPresets {
     )
 }
 
+@Immutable
 data class MusicSection(
     val title: String,
     val subtitle: String? = null,
     val tracks: List<Track>
 )
 
+@Immutable
 data class LyricLine(
     val timestampMs: Long,
     val text: String
 )
 
+@Immutable
 data class LyricsResult(
     val syncedLines: List<LyricLine> = emptyList(),
     val plainLyrics: String? = null,
@@ -117,6 +125,7 @@ enum class AudioQuality(val label: String, val description: String) {
     LOW("Data Saver", "Efficient lower bitrate for slower networks")
 }
 
+@Immutable
 data class ContentCountry(
     val code: String,
     val name: String,
@@ -133,85 +142,85 @@ object ContentCountries {
             code = "IN",
             name = "India",
             subtitle = "Bollywood, Telugu, Tamil, Punjabi & Indie",
-            musicQuery = "Bollywood Hindi Telugu Tamil Punjabi trending hit songs 2025",
-            videoQuery = "Indian Bollywood Telugu Tamil official music video 2025"
+            musicQuery = "Bollywood Hindi Telugu Tamil Punjabi latest trending hit songs",
+            videoQuery = "Indian Bollywood Telugu Tamil latest official music video"
         ),
         ContentCountry(
             code = "US",
             name = "United States",
             subtitle = "Billboard Pop, Hip-Hop & R&B",
-            musicQuery = "US Billboard Top 100 trending hit songs 2025",
-            videoQuery = "US trending official music video 2025"
+            musicQuery = "US Billboard Top 100 latest trending hit songs",
+            videoQuery = "US latest trending official music video"
         ),
         ContentCountry(
             code = "GB",
             name = "United Kingdom",
             subtitle = "UK Official Charts, Pop & Indie",
-            musicQuery = "UK Official Top 40 trending songs 2025",
-            videoQuery = "UK Pop official music video 2025"
+            musicQuery = "UK Official Top 40 trending songs",
+            videoQuery = "UK Pop latest official music video"
         ),
         ContentCountry(
             code = "KR",
             name = "South Korea",
             subtitle = "K-Pop, K-Indie & OSTs",
-            musicQuery = "K-Pop Korean trending hit songs 2025",
-            videoQuery = "K-Pop official music video 2025"
+            musicQuery = "K-Pop Korean latest trending hit songs",
+            videoQuery = "K-Pop latest official music video"
         ),
         ContentCountry(
             code = "JP",
             name = "Japan",
             subtitle = "J-Pop, Anime OST & City Pop",
-            musicQuery = "J-Pop Japanese trending hit songs 2025",
-            videoQuery = "J-Pop official music video 2025"
+            musicQuery = "J-Pop Japanese latest trending hit songs",
+            videoQuery = "J-Pop latest official music video"
         ),
         ContentCountry(
             code = "PK",
             name = "Pakistan",
             subtitle = "Coke Studio, Sufi & Pop",
-            musicQuery = "Pakistani hit songs Coke Studio Atif Aslam 2025",
-            videoQuery = "Pakistani official music video 2025"
+            musicQuery = "Pakistani latest hit songs Coke Studio pop",
+            videoQuery = "Pakistani latest official music video"
         ),
         ContentCountry(
             code = "ES",
             name = "Spain & Latin",
             subtitle = "Latin Pop, Reggaeton & Urbano",
-            musicQuery = "Latin Spanish Reggaeton top hits 2025",
-            videoQuery = "Latin Reggaeton official music video 2025"
+            musicQuery = "Latin Spanish Reggaeton latest top hits",
+            videoQuery = "Latin Reggaeton latest official music video"
         ),
         ContentCountry(
             code = "BR",
             name = "Brazil",
             subtitle = "Brazilian Pop, Sertanejo & Funk",
-            musicQuery = "Brazil top trending songs Sertanejo Pop 2025",
-            videoQuery = "Brazil official music video 2025"
+            musicQuery = "Brazil top trending songs Sertanejo Pop",
+            videoQuery = "Brazil latest official music video"
         ),
         ContentCountry(
             code = "CA",
             name = "Canada",
             subtitle = "Canadian Pop, Rap & Indie",
-            musicQuery = "Canadian top trending songs 2025",
-            videoQuery = "Canada official music video 2025"
+            musicQuery = "Canadian top trending hit songs",
+            videoQuery = "Canada latest official music video"
         ),
         ContentCountry(
             code = "AU",
             name = "Australia",
             subtitle = "Australian Pop, Dance & Indie",
-            musicQuery = "Australia top trending songs 2025",
-            videoQuery = "Australia official music video 2025"
+            musicQuery = "Australia top trending hit songs",
+            videoQuery = "Australia latest official music video"
         ),
         ContentCountry(
             code = "DE",
             name = "Germany",
             subtitle = "German Pop, Rap & Electronic",
-            musicQuery = "Germany top charts songs 2025",
-            videoQuery = "Germany official music video 2025"
+            musicQuery = "Germany top charts hit songs",
+            videoQuery = "Germany latest official music video"
         ),
         ContentCountry(
             code = "FR",
             name = "France",
             subtitle = "French Pop, Rap & Chanson",
-            musicQuery = "France top trending songs 2025",
-            videoQuery = "France official music video 2025"
+            musicQuery = "France top trending hit songs",
+            videoQuery = "France latest official music video"
         )
     )
 
@@ -220,6 +229,7 @@ object ContentCountries {
     fun defaultSelection(): List<ContentCountry> = listOf(all.first())
 }
 
+@Immutable
 data class MoodCategory(
     val id: String,
     val label: String,
@@ -231,13 +241,13 @@ data class MoodCategory(
 object MoodCategories {
     val all = listOf(
         MoodCategory("all", "For You", null),
-        MoodCategory("videos", "Music Videos", "official music video trending hits 2025", preferVideo = true),
-        MoodCategory("bollywood", "Bollywood", "Bollywood latest Hindi hit songs 2025", regionAware = false),
-        MoodCategory("south", "Telugu & Tamil", "Telugu Tamil latest hit songs 2025 Anirudh", regionAware = false),
-        MoodCategory("punjabi", "Punjabi", "Punjabi latest hit songs 2025 Diljit Dosanjh Karan Aujla", regionAware = false),
+        MoodCategory("videos", "Music Videos", "latest official music video trending hits", preferVideo = true),
+        MoodCategory("bollywood", "Bollywood", "Bollywood latest Hindi hit songs", regionAware = false),
+        MoodCategory("south", "Telugu & Tamil", "Telugu Tamil latest trending hit songs", regionAware = false),
+        MoodCategory("punjabi", "Punjabi", "Punjabi latest trending hit songs", regionAware = false),
         MoodCategory("chill", "Chill", "chill lofi acoustic vibes songs"),
-        MoodCategory("workout", "Workout", "workout gym hype energy songs"),
-        MoodCategory("devotional", "Sufi & Soul", "Sufi soulful acoustic indie Indian songs", regionAware = false),
+        MoodCategory("workout", "Workout", "workout gym hype energy hit songs"),
+        MoodCategory("devotional", "Sufi & Soul", "Sufi soulful acoustic indie songs", regionAware = false),
         MoodCategory("night", "Late Night", "late night romantic slow chill songs")
     )
 }

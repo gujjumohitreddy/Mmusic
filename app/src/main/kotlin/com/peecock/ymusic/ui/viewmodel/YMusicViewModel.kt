@@ -31,7 +31,10 @@ import com.peecock.ymusic.player.EqualizerUiState
 import com.peecock.ymusic.player.PlaybackManager
 import com.peecock.ymusic.player.PlaybackProgress
 import com.peecock.ymusic.player.PlaybackUiState
+import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -42,23 +45,29 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+@Immutable
 sealed interface DiscoveryContentState {
     data object Loading : DiscoveryContentState
+    @Immutable
     data class Success(val sections: List<MusicSection>) : DiscoveryContentState
+    @Immutable
     data class Error(val message: String) : DiscoveryContentState
 }
 
+@Immutable
 data class HomeUiState(
     val selectedMood: MoodCategory = MoodCategories.all.first(),
     val content: DiscoveryContentState = DiscoveryContentState.Loading
 )
 
+@Immutable
 data class SearchUiState(
     val query: String = "",
     val filter: SearchFilter = SearchFilter.SONGS,
     val isLoading: Boolean = false,
     val hasSearched: Boolean = false,
     val results: List<Track> = emptyList(),
+    val suggestions: List<String> = emptyList(),
     val errorMessage: String? = null
 )
 
@@ -165,6 +174,9 @@ class YMusicViewModel(
 
     private var homeJob: Job? = null
     private var searchJob: Job? = null
+    private var suggestionsJob: Job? = null
+
+    private val safeHandler = CoroutineExceptionHandler { _, _ -> }
 
     init {
         loadHome(MoodCategories.all.first())
@@ -344,23 +356,24 @@ class YMusicViewModel(
     }
 
     fun refreshHome() {
-        loadHome(_homeState.value.selectedMood)
+        loadHome(_homeState.value.selectedMood, forceRefresh = true)
     }
 
-    private fun loadHome(mood: MoodCategory) {
+    private fun loadHome(mood: MoodCategory, forceRefresh: Boolean = false) {
         homeJob?.cancel()
         _homeState.value = HomeUiState(
             selectedMood = mood,
             content = DiscoveryContentState.Loading
         )
         val activeCountries = _selectedCountries.value
-        homeJob = viewModelScope.launch {
+        homeJob = viewModelScope.launch(safeHandler) {
             runCatching {
                 repository.loadHomeDiscovery(
                     moodQuery = mood.query,
                     preferVideo = mood.preferVideo,
                     countries = activeCountries,
-                    regionAwareMood = mood.regionAware
+                    regionAwareMood = mood.regionAware,
+                    forceRefresh = forceRefresh
                 )
             }.onSuccess { sections ->
                 if (sections.isEmpty()) {
@@ -389,11 +402,40 @@ class YMusicViewModel(
     }
 
     fun updateSearchQuery(query: String) {
-        _searchState.update { it.copy(query = query) }
+        _searchState.update {
+            it.copy(
+                query = query,
+                hasSearched = if (query.isBlank()) false else false,
+                errorMessage = null
+            )
+        }
+        suggestionsJob?.cancel()
         if (query.isBlank()) {
             searchJob?.cancel()
             _searchState.update {
-                it.copy(isLoading = false, hasSearched = false, results = emptyList(), errorMessage = null)
+                it.copy(
+                    isLoading = false,
+                    hasSearched = false,
+                    results = emptyList(),
+                    suggestions = emptyList(),
+                    errorMessage = null
+                )
+            }
+            return
+        }
+        val trimmed = query.trim()
+        if (trimmed.length < 2) {
+            _searchState.update { it.copy(suggestions = emptyList()) }
+            return
+        }
+        val primaryRegion = _selectedCountries.value.firstOrNull()?.code ?: ContentCountries.DEFAULT_CODE
+        suggestionsJob = viewModelScope.launch(safeHandler) {
+            delay(220L)
+            val fetched = runCatching {
+                repository.fetchSearchSuggestions(trimmed, primaryRegion)
+            }.getOrDefault(emptyList())
+            if (_searchState.value.query.trim() == trimmed && !_searchState.value.hasSearched) {
+                _searchState.update { it.copy(suggestions = fetched) }
             }
         }
     }
@@ -409,11 +451,18 @@ class YMusicViewModel(
         val query = (explicitQuery ?: _searchState.value.query).trim()
         if (query.isEmpty()) return
         searchJob?.cancel()
+        suggestionsJob?.cancel()
         _searchState.update {
-            it.copy(query = query, isLoading = true, hasSearched = true, errorMessage = null)
+            it.copy(
+                query = query,
+                isLoading = true,
+                hasSearched = true,
+                suggestions = emptyList(),
+                errorMessage = null
+            )
         }
         val primaryRegion = _selectedCountries.value.firstOrNull()?.code ?: ContentCountries.DEFAULT_CODE
-        searchJob = viewModelScope.launch {
+        searchJob = viewModelScope.launch(safeHandler) {
             runCatching {
                 repository.searchTracks(query, _searchState.value.filter, primaryRegion)
             }.onSuccess { tracks ->

@@ -736,6 +736,7 @@ fun NowPlayingOverlay(
                                 url = track.thumbnailUrl,
                                 contentDescription = stringResource(R.string.cd_album_art),
                                 cornerRadius = 28.dp,
+                                decodeSizePx = 720,
                                 modifier = Modifier
                                     .then(
                                         if (isLandscape) {
